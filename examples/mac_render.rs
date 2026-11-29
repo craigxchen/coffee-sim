@@ -1,14 +1,14 @@
-//! Offscreen VISUAL of the seam M0 static column (docs/plans/2026-07-09-002 U2 oracle):
-//! blue water column standing on the brown grain bed, rendered from the seam's merged
-//! canonical buffers at a few timepoints. Writes PPM frames to /tmp/seam-m0/.
-//!
-//! Run: `cargo run --release --example seam_render` (env: `SAT=`, `SPACING=`).
+//! Render the actual MAC reference brew through the shared GPU renderer.
+//! Run `cargo run --release --example mac_render -- /tmp/mac-render`.
 
 use coffee_sim::emission::EmissionInput;
-use coffee_sim::engine::Scene;
+use coffee_sim::engine::{
+    scene::{SeedRegion, Species},
+    Scene,
+};
 use coffee_sim::models::Materials;
 use coffee_sim::solvers::base::Solver;
-use coffee_sim::solvers::seam::SeamSolver;
+use coffee_sim::solvers::mac::MacSolver;
 use coffee_sim::ui::{OrbitCamera, Renderer};
 use coffee_sim::utils::config::Config;
 use coffee_sim::utils::gpu::GpuContext;
@@ -19,42 +19,53 @@ const H: u32 = 640;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DT: f32 = 1.0 / 60.0;
 
-fn env_f32(key: &str, default: f32) -> f32 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
-
 fn main() {
     let Some(gpu) = GpuContext::new_headless() else {
-        eprintln!("seam_render: no GPU adapter; cannot run.");
-        return;
+        panic!("mac_render requires a GPU adapter");
     };
-    std::fs::create_dir_all("/tmp/seam-m0").unwrap();
-    let s = env_f32("SPACING", 0.32);
+    let output = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "/tmp/mac-render".into());
+    std::fs::create_dir_all(&output).unwrap();
+    let scene = Scene {
+        box_max: [6.0, 8.0, 4.0],
+        gravity: [0.0, -4.0, 0.0],
+        regions: vec![SeedRegion {
+            min: [1.0, 0.0, 1.0],
+            max: [5.0, 1.5, 3.0],
+            species: Species::Grain,
+        }],
+        ..Scene::default()
+    };
     let mats = Materials {
-        particle_spacing: s,
-        support_radius: 2.0 * s,
-        grain_diameter: 2.0 * s,
-        grain_mass: 10.0,
+        particle_spacing: 0.25,
+        particle_mass: 0.25f32.powi(3),
+        grain_diameter: 0.5,
+        grain_mass: 0.1,
         ..Materials::default()
     };
-    let scene = Scene::debug_seam_static_column();
-    let mut seam = SeamSolver::build(&scene, &mats, &Config::default(), &gpu);
-    seam.prewet_bed(env_f32("SAT", 1.0));
-
-    let grain_volume = std::f32::consts::FRAC_PI_6 * mats.grain_diameter.powi(3);
-    let v_cap = mats.r_max * mats.rho_ratio * grain_volume;
+    let mut cfg = Config {
+        absorb_rate: 0.5,
+        extract_rate: 1.0,
+        seed_jitter: 0.0,
+        drag_scale: 0.005,
+        ..Config::default()
+    };
+    cfg.mac.cell_size = 0.5;
+    cfg.mac.open_bottom = true;
+    cfg.mac.capillary_pressure = 0.02;
+    cfg.nozzle_radius = 0.3;
+    let mut solver = MacSolver::build(&scene, &mats, &cfg, &gpu);
     let mut renderer = Renderer::new(&gpu, FORMAT, (W, H), 0.5 * mats.particle_spacing);
     renderer.set_grain_radius_scale(mats.grain_diameter / mats.particle_spacing);
-    renderer.set_moisture_scale(1.0 / v_cap);
-    // Frame on the column + bed region (not the tall empty box).
-    let mut camera = OrbitCamera::framing(Vec3::new(-5.0, -10.5, -5.0), Vec3::new(5.0, -2.0, 5.0));
-    camera.orbit(0.35, -0.15);
-
+    renderer.set_gizmo_enabled(false);
+    renderer.set_cross_section_enabled(false);
+    let mut camera = OrbitCamera::framing(Vec3::new(0.5, 0.0, 0.5), Vec3::new(5.5, 5.4, 3.5));
+    camera.orbit(0.35, -0.25);
+    camera.distance *= 0.78;
+    let mut metrics = String::from("frame,time,free,absorbed,drained,extracted\n");
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("seam-offscreen"),
+        label: Some("mac-offscreen"),
         size: wgpu::Extent3d {
             width: W,
             height: H,
@@ -69,15 +80,31 @@ fn main() {
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let shots = [0u32, 60, 200, 600, 1200];
-    let last = *shots.last().unwrap();
-    for frame in 0..=last {
-        seam.step(DT, &EmissionInput::default());
-        if shots.contains(&frame) {
-            renderer.render(&view, &seam.particles(), &camera);
+    for frame in 0..=360 {
+        if frame > 0 {
+            solver.step(
+                DT,
+                &EmissionInput {
+                    kettle_pos: [3.0, 5.0, 2.0],
+                    flow_rate: if frame <= 180 { 0.6 } else { 0.0 },
+                    ..EmissionInput::default()
+                },
+            );
+        }
+        if frame % 3 == 0 {
+            renderer.render(&view, &solver.particles(), &camera);
+            let d = solver.diagnostics();
+            metrics.push_str(&format!(
+                "{frame},{},{},{},{},{}\n",
+                d.time,
+                d.free_water,
+                d.absorbed_water,
+                d.drained_water,
+                d.dissolved_solute + d.retained_solute + d.drained_solute
+            ));
             let bytes_per_row = W * 4;
             let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("seam-render-readback"),
+                label: Some("mac-render-readback"),
                 size: (bytes_per_row * H) as u64,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
@@ -123,9 +150,10 @@ fn main() {
             for px in data.chunks_exact(4) {
                 ppm.extend_from_slice(&px[..3]);
             }
-            let path = format!("/tmp/seam-m0/frame_{frame:04}.ppm");
+            let path = format!("{output}/frame_{frame:04}.ppm");
             std::fs::write(&path, ppm).unwrap();
-            eprintln!("wrote {path} ({} water + {} grains)", seam.water_count(), seam.solid_count());
         }
     }
+    std::fs::write(format!("{output}/metrics.csv"), metrics).unwrap();
+    eprintln!("Rendered 121 frames to {output}");
 }

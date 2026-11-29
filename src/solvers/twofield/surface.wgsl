@@ -75,7 +75,7 @@ const FLOOD_OUTSIDE: f32 = 1.0;
 // cavity gate's enclosed slab is 288), so the band is enormous — this can never gate a real
 // cavity. Both levels gate on this one authoritative FINE count (bubble_coarse reads pocket_f[0]
 // too), so the coarse correction releases on exactly the same criterion as the fine solve.
-const MIN_POCKET_FINE_CELLS: u32 = 8u;
+const MIN_POCKET_FINE_CELLS: u32 = 27u;
 
 // =================================== flood_init ================================================
 // Seed the OUTSIDE label: air cells in the topmost in-box layer (the open atmosphere face), AND
@@ -106,8 +106,9 @@ fn flood_init(@builtin(global_invocation_id) gid: vec3<u32>) {
         let h = params.grid_origin.w;
         let cc = vec3<f32>(cell_coords(c));
         let center = params.grid_origin.xyz + (cc + vec3<f32>(0.5)) * h;
-        if (center.y + h > params.box_max.y) {
-            label = FLOOD_OUTSIDE; // the cell above is out of the box: open face
+        if (center.y + h > params.box_max.y
+            || (params.coupling.w > 0.5 && center.y - h < params.box_min.y)) {
+            label = FLOOD_OUTSIDE; // open atmosphere face (top, or bottom when filter floor is open)
         } else if (params.num_solids > 0u
             && solid_union(center, PHASE_WATER).dist < FLOOD_WALL_BAND * h) {
             // Any air cell within FLOOD_WALL_BAND cells of an SDF wall is OPEN, not trapped gas:
@@ -125,31 +126,239 @@ fn flood_init(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // =================================== flood_sweep ===============================================
-// One 6-neighbor propagation step, ping-pong (read 11, write 12). Non-air cells keep label 0
-// (fluid blocks propagation), so reading a neighbor's label needs no category check.
+// 6×6×6 shared-memory tiled 6-neighbor propagation step (ping-pong: read 11, write 12).
+// Loads an 8×8×8 tile+1-cell halo into workgroup shared memory (4 KB), runs 6 internal
+// 6-neighbor steps with zero global memory traffic, and writes the updated 6×6×6 interior.
+// Advances the flood front ≥4–6 cells per dispatch with exact 6-neighbor topology (never jumps
+// across a 1-cell fluid wall). 100% uniform control flow around every workgroupBarrier().
+const FLOOD_TILE: u32 = 6u;
+const FLOOD_STEPS: u32 = 6u;
+var<workgroup> flood_a: array<u32, 512>; // bit 1 = CELL_AIR, bit 0 = FLOOD_OUTSIDE
+var<workgroup> flood_b: array<u32, 512>;
+
+@compute @workgroup_size(216)
+fn flood_sweep(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let nc = fine_cells();
+    let tx = (nc.x + FLOOD_TILE - 1u) / FLOOD_TILE;
+    let ty = (nc.y + FLOOD_TILE - 1u) / FLOOD_TILE;
+    let t = wg.x;
+    let t_coord = vec3<u32>(t % tx, (t / tx) % ty, t / (tx * ty));
+    let origin = vec3<i32>(t_coord * FLOOD_TILE) - vec3<i32>(1);
+    let tid = lid.x; // 0..216
+
+    for (var ld = 0u; ld < 3u; ld = ld + 1u) {
+        let idx = ld * 216u + tid;
+        if (idx < 512u) {
+            let lx = idx & 7u;
+            let ly = (idx >> 3u) & 7u;
+            let lz = idx >> 6u;
+            let gc = origin + vec3<i32>(i32(lx), i32(ly), i32(lz));
+            var v = 0u;
+            if (cell_in_range(gc)) {
+                let ci = cell_index(gc);
+                if (cell_meta[ci].w == CELL_AIR) {
+                    v = 2u | select(0u, 1u, pf_src[ci] > 0.5);
+                }
+            }
+            flood_a[idx] = v;
+            flood_b[idx] = v;
+        }
+    }
+    workgroupBarrier();
+
+    let ix = (tid % FLOOD_TILE) + 1u;
+    let iy = ((tid / FLOOD_TILE) % FLOOD_TILE) + 1u;
+    let iz = (tid / (FLOOD_TILE * FLOOD_TILE)) + 1u;
+    let sidx = ix + 8u * (iy + 8u * iz);
+    for (var step = 0u; step < FLOOD_STEPS; step = step + 1u) {
+        if ((step & 1u) == 0u) {
+            var v = flood_a[sidx];
+            if ((v & 2u) != 0u && (v & 1u) == 0u) {
+                let nb = flood_a[sidx - 1u] | flood_a[sidx + 1u]
+                    | flood_a[sidx - 8u] | flood_a[sidx + 8u]
+                    | flood_a[sidx - 64u] | flood_a[sidx + 64u];
+                v = v | (nb & 1u);
+            }
+            flood_b[sidx] = v;
+        } else {
+            var v = flood_b[sidx];
+            if ((v & 2u) != 0u && (v & 1u) == 0u) {
+                let nb = flood_b[sidx - 1u] | flood_b[sidx + 1u]
+                    | flood_b[sidx - 8u] | flood_b[sidx + 8u]
+                    | flood_b[sidx - 64u] | flood_b[sidx + 64u];
+                v = v | (nb & 1u);
+            }
+            flood_a[sidx] = v;
+        }
+        workgroupBarrier();
+    }
+
+    let gc = origin + vec3<i32>(i32(ix), i32(iy), i32(iz));
+    if (cell_in_range(gc)) {
+        pf_dst[cell_index(gc)] = select(0.0, FLOOD_OUTSIDE, (flood_a[sidx] & 1u) != 0u);
+    }
+}
+
+// =================================== hierarchical coarse flood =================================
+// Coarse-grid flood-fill + fine prolongation (reuses pc_a/pc_b at coarse_dims, zero extra buffers):
+//   1. A coarse cell is a COARSE_AIR conductor (label >= 1.0) ONLY when ALL of its in-range fine
+//      children are CELL_AIR — so coarse propagation can NEVER leak across even a 1-cell fluid wall.
+//   2. A pure-air coarse cell is seeded OUTSIDE (2.0) if any fine child OR any immediate outer
+//      6-face neighbor fine cell is already FLOOD_OUTSIDE in pf_src (after 2 pre-sweeps).
+//   3. A handful of 6×6×6 shared-memory tiled coarse sweeps cross the entire box in ~8 workgroups.
+//   4. flood_prolong marks every fine child of an OUTSIDE coarse cell as FLOOD_OUTSIDE, then 2
+//      post-sweeps fill mixed boundary blocks and narrow channels.
+const COARSE_AIR_UNSEEN: f32 = 1.0;
+const COARSE_AIR_OUTSIDE: f32 = 2.0;
+
 @compute @workgroup_size(256)
-fn flood_sweep(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn flood_coarse_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = gid.x;
-    if (c >= num_fine_cells()) {
+    if (c >= num_coarse_cells()) {
         return;
     }
-    var label = 0.0;
-    if (cell_meta[c].w == CELL_AIR) {
-        label = pf_src[c];
-        if (label < 0.5) {
-            let cc = vec3<i32>(cell_coords(c));
-            for (var a = 0; a < 3; a = a + 1) {
-                for (var s = -1; s <= 1; s = s + 2) {
-                    var n = cc;
-                    n[a] = n[a] + s;
-                    if (cell_in_range(n) && pf_src[cell_index(n)] > 0.5) {
-                        label = FLOOD_OUTSIDE;
-                    }
+    let cc = vec3<i32>(ccell_coords(c));
+    let r = i32(params.coarse_dims.w);
+    let base = cc * r;
+    var all_air = true;
+    var any_in_range = false;
+    var seed_out = false;
+    for (var dz = 0; dz < r; dz = dz + 1) {
+        for (var dy = 0; dy < r; dy = dy + 1) {
+            for (var dx = 0; dx < r; dx = dx + 1) {
+                let fc = base + vec3<i32>(dx, dy, dz);
+                if (!cell_in_range(fc)) {
+                    continue;
+                }
+                any_in_range = true;
+                let fi = cell_index(fc);
+                if (cell_meta[fi].w != CELL_AIR) {
+                    all_air = false;
+                } else if (pf_src[fi] > 0.5) {
+                    seed_out = true;
                 }
             }
         }
     }
-    pf_dst[c] = label;
+    // Also seed from any immediate 6-face neighbor outside the r³ block that is already OUTSIDE
+    // (6-connected across the block face into this pure-air block).
+    if (all_air && any_in_range && !seed_out) {
+        for (var b = 0; b < r; b = b + 1) {
+            for (var a = 0; a < r; a = a + 1) {
+                // -x and +x faces
+                let xm = base + vec3<i32>(-1, a, b);
+                if (cell_in_range(xm) && pf_src[cell_index(xm)] > 0.5) { seed_out = true; }
+                let xp = base + vec3<i32>(r, a, b);
+                if (cell_in_range(xp) && pf_src[cell_index(xp)] > 0.5) { seed_out = true; }
+                // -y and +y faces
+                let ym = base + vec3<i32>(a, -1, b);
+                if (cell_in_range(ym) && pf_src[cell_index(ym)] > 0.5) { seed_out = true; }
+                let yp = base + vec3<i32>(a, r, b);
+                if (cell_in_range(yp) && pf_src[cell_index(yp)] > 0.5) { seed_out = true; }
+                // -z and +z faces
+                let zm = base + vec3<i32>(a, b, -1);
+                if (cell_in_range(zm) && pf_src[cell_index(zm)] > 0.5) { seed_out = true; }
+                let zp = base + vec3<i32>(a, b, r);
+                if (cell_in_range(zp) && pf_src[cell_index(zp)] > 0.5) { seed_out = true; }
+            }
+        }
+    }
+    var out_val = 0.0;
+    if (all_air && any_in_range) {
+        out_val = select(COARSE_AIR_UNSEEN, COARSE_AIR_OUTSIDE, seed_out);
+    }
+    pc_dst[c] = out_val;
+}
+
+@compute @workgroup_size(216)
+fn flood_coarse_sweep(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let nc = coarse_cells();
+    let tx = (nc.x + FLOOD_TILE - 1u) / FLOOD_TILE;
+    let ty = (nc.y + FLOOD_TILE - 1u) / FLOOD_TILE;
+    let t = wg.x;
+    let t_coord = vec3<u32>(t % tx, (t / tx) % ty, t / (tx * ty));
+    let origin = vec3<i32>(t_coord * FLOOD_TILE) - vec3<i32>(1);
+    let tid = lid.x;
+
+    for (var ld = 0u; ld < 3u; ld = ld + 1u) {
+        let idx = ld * 216u + tid;
+        if (idx < 512u) {
+            let lx = idx & 7u;
+            let ly = (idx >> 3u) & 7u;
+            let lz = idx >> 6u;
+            let gc = origin + vec3<i32>(i32(lx), i32(ly), i32(lz));
+            var v = 0u;
+            if (ccell_in_range(gc)) {
+                let raw = pc_src[ccell_index(gc)];
+                if (raw > 0.5) {
+                    v = 2u | select(0u, 1u, raw > 1.5);
+                }
+            }
+            flood_a[idx] = v;
+            flood_b[idx] = v;
+        }
+    }
+    workgroupBarrier();
+
+    let ix = (tid % FLOOD_TILE) + 1u;
+    let iy = ((tid / FLOOD_TILE) % FLOOD_TILE) + 1u;
+    let iz = (tid / (FLOOD_TILE * FLOOD_TILE)) + 1u;
+    let sidx = ix + 8u * (iy + 8u * iz);
+    for (var step = 0u; step < FLOOD_STEPS; step = step + 1u) {
+        if ((step & 1u) == 0u) {
+            var v = flood_a[sidx];
+            if ((v & 2u) != 0u && (v & 1u) == 0u) {
+                let nb = flood_a[sidx - 1u] | flood_a[sidx + 1u]
+                    | flood_a[sidx - 8u] | flood_a[sidx + 8u]
+                    | flood_a[sidx - 64u] | flood_a[sidx + 64u];
+                v = v | (nb & 1u);
+            }
+            flood_b[sidx] = v;
+        } else {
+            var v = flood_b[sidx];
+            if ((v & 2u) != 0u && (v & 1u) == 0u) {
+                let nb = flood_b[sidx - 1u] | flood_b[sidx + 1u]
+                    | flood_b[sidx - 8u] | flood_b[sidx + 8u]
+                    | flood_b[sidx - 64u] | flood_b[sidx + 64u];
+                v = v | (nb & 1u);
+            }
+            flood_a[sidx] = v;
+        }
+        workgroupBarrier();
+    }
+
+    let gc = origin + vec3<i32>(i32(ix), i32(iy), i32(iz));
+    if (ccell_in_range(gc)) {
+        let v = flood_a[sidx];
+        var out_val = 0.0;
+        if ((v & 2u) != 0u) {
+            out_val = select(COARSE_AIR_UNSEEN, COARSE_AIR_OUTSIDE, (v & 1u) != 0u);
+        }
+        pc_dst[ccell_index(gc)] = out_val;
+    }
+}
+
+@compute @workgroup_size(256)
+fn flood_prolong(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let c = gid.x;
+    if (c >= num_fine_cells()) {
+        return;
+    }
+    if (cell_meta[c].w != CELL_AIR || pf_src[c] > 0.5) {
+        return;
+    }
+    let fc = cell_coords(c);
+    let r = params.coarse_dims.w;
+    let cc = vec3<i32>(fc / r);
+    if (ccell_in_range(cc) && pc_src[ccell_index(cc)] > 1.5) {
+        pf_src[c] = FLOOD_OUTSIDE;
+    }
 }
 
 // =================================== pocket_mark ===============================================
@@ -212,7 +421,8 @@ fn pocket_mark(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (params.dbg.w > 0.5) {
                 s_under = deficit / (kfac * params.dt);
             } else {
-                s_under = deficit / (DENSITY_RELAX_FRAMES * params.dt);
+                let relax_rate = 60.0 / DENSITY_RELAX_FRAMES;
+                s_under = deficit * relax_rate;
             }
             cell_meta[c].x = cm.x + cm.y * s_under / params.dt;
         }
@@ -336,12 +546,23 @@ fn bubble_fine(@builtin(local_invocation_id) lid: vec3<u32>) {
         }
         off = off / 2u;
     }
+    if (count > 0u && count < MIN_POCKET_FINE_CELLS) {
+        for (var it = 0u; it < trips; it = it + 1u) {
+            let li = it * 256u + t;
+            if (li < count) {
+                let c = atomicLoad(&pocket_f[li + 1u]);
+                cell_meta[c] = vec4<f32>(0.0, 0.0, 0.0, CELL_AIR);
+            }
+        }
+        if (t == 0u) {
+            bubble[0] = 0.0;
+            bubble[1] = 0.0;
+            bubble[2] = 0.0;
+        }
+        return;
+    }
     if (t == 0u) {
-        // Sub-resolution release (header: MIN_POCKET_FINE_CELLS): a pocket too small to be a
-        // resolved incompressible bubble is open air — λ = 0, present-flag cleared (so the next
-        // frame's bubble solves early-out and pocket_present() reads false). Guards the residual
-        // V60-cone draining-film entrainment without touching the large pour cavity.
-        if (count < MIN_POCKET_FINE_CELLS) {
+        if (count == 0u) {
             bubble[0] = 0.0;
             bubble[1] = 0.0;
             bubble[2] = 0.0;

@@ -21,7 +21,7 @@ pub enum PourEvent {
 pub struct EmissionInput {
     /// Kettle spout position (world space).
     pub kettle_pos: [f32; 3],
-    /// Volumetric flow rate (scene units / s).
+    /// Volumetric flow rate (scene units³ / s).
     pub flow_rate: f32,
     /// Pour angle (radians).
     pub pour_angle: f32,

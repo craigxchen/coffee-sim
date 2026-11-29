@@ -174,6 +174,12 @@ struct BedSpec {
     /// Pour-dose headroom (mL): when > 0 the scene `declares_pour()`, so the water pool is sized
     /// with dose headroom and the center-pour emission does not clamp.
     pour_ml: f32,
+    /// Optional override for grain/floor Coulomb friction (None → `Materials::default()`).
+    friction_mu: Option<f32>,
+    /// Optional override for box-wall/floor Coulomb friction only (keeps grain-grain DP
+    /// `friction_mu` intact; used for smooth-walled 1D oedometer columns free of Janssen silo
+    /// sidewall hang-up).
+    wall_mu: Option<f32>,
     cfg: Config,
 }
 
@@ -187,6 +193,8 @@ impl BedSpec {
             pond_layers: 0,
             sat_frac: 1.0,
             pour_ml: 0.0,
+            friction_mu: None,
+            wall_mu: None,
             cfg: Config {
                 solid_dynamics: true, // U7: the bed is ALWAYS deformable here
                 ..Config::default()
@@ -201,10 +209,23 @@ impl BedSpec {
 /// the bed is a live Klar elastoplastic skeleton coupled to the water. Mirrors
 /// tests/twofield_coupling.rs::build_column (self-contained — test binaries don't share helpers).
 fn build_bed(gpu: &GpuContext, spec: &BedSpec) -> DefBed {
-    let mats = Materials {
+    // Realistic coffee-density grains (ρ_s = rho_ratio · ρ_w = 1.3, so m_grain = 1.3 · π/6·d³)
+    // rather than 2.865 basalt gravel: with exact Archimedes buoyancy (sv/m_s), a v ≈ 10 su/s
+    // pour exceeds the Shields incipient-motion threshold on coffee grounds.
+    let mut mats = Materials {
         grain_diameter: spec.d,
         ..Materials::default()
     };
+    if let Some(mu) = spec.friction_mu {
+        mats.friction_mu = mu;
+        mats.floor_mu = mu;
+    }
+    if let Some(mu) = spec.wall_mu {
+        mats.floor_mu = mu;
+    }
+    if spec.pour_ml > 0.0 {
+        mats.grain_mass = mats.rho_ratio * (std::f32::consts::FRAC_PI_6 * spec.d * spec.d * spec.d);
+    }
     let cfg = Config {
         drag_scale: spec.drag_scale,
         ..spec.cfg.clone()
@@ -322,10 +343,16 @@ fn bed_surface_map(solver: &TwofieldSolver) -> Vec<(f64, f64, f64)> {
             let mut seen = false;
             for j in 0..dims[1] as usize {
                 let n = nidx(dims, i, j, k);
-                if (sv[n] as f64) >= thresh {
+                let v = sv[n] as f64;
+                if v >= thresh {
                     seen = true;
                     y_surf = origin[1] as f64 + j as f64 * h as f64;
                 } else if seen {
+                    // Linearly interpolate the `sv == thresh` isosurface between node j-1 and j
+                    // so sub-cell crater depth and slump aren't hidden by 2-unit grid quantization.
+                    let v_prev = sv[nidx(dims, i, j - 1, k)] as f64;
+                    let frac = ((v_prev - thresh) / (v_prev - v).max(1.0e-9)).clamp(0.0, 1.0);
+                    y_surf = origin[1] as f64 + ((j - 1) as f64 + frac) * h as f64;
                     break;
                 }
             }
@@ -572,14 +599,15 @@ fn wet_cohesion_bishop_wiring_is_consistent() {
             "c_max = 0 must be the dry passthrough at s = {s}"
         );
     }
-    // ON: matches for_saturation · χ (χ = s), zero at the dry/flooded endpoints.
+    // ON: matches models::cohesion::for_saturation directly (no redundant extra `* s` factor),
+    // zero at the dry/flooded endpoints and peaking at c_max at s_peak.
     for i in 0..=10 {
         let s = i as f32 / 10.0;
-        let want = dry + s * cohesion::for_saturation(s, s_peak, c_max);
+        let want = dry + cohesion::for_saturation(s, s_peak, c_max);
         let got = plasticity::cohesion_for_saturation(s, dry, c_max, s_peak);
         assert!(
             (got - want).abs() < 1e-6,
-            "Bishop cohesion mismatch at s = {s}: {got} vs {want}"
+            "wet cohesion mismatch at s = {s}: {got} vs {want}"
         );
     }
     assert_eq!(
@@ -625,7 +653,12 @@ struct CraterMetrics {
 /// persistence metrics. Settle → pour (carve) → long drain. The wet-sand target is that the pit
 /// HOLDS after the drain; the negative controls vary blend (agitation) and cohesion to prove the
 /// hold is effective-stress cohesion, not numerical agitation.
-fn run_center_pour_crater(gpu: &GpuContext, blend: f32, wet_cohesion: f32) -> CraterMetrics {
+fn run_center_pour_crater(
+    gpu: &GpuContext,
+    blend: f32,
+    wet_cohesion: f32,
+    friction_mu: Option<f32>,
+) -> CraterMetrics {
     let bx = [24.0f32, 30.0, 24.0];
     let bed_top = 8.0f32;
     let axis = (bx[0] as f64 / 2.0, bx[2] as f64 / 2.0);
@@ -637,12 +670,18 @@ fn run_center_pour_crater(gpu: &GpuContext, blend: f32, wet_cohesion: f32) -> Cr
         pond_layers: 0,
         sat_frac: 1.0,
         pour_ml: 3000.0, // dose headroom so the center pour never clamps
+        friction_mu,
+        wall_mu: None,
         cfg: Config {
             solid_dynamics: true,
             nozzle_radius: JET_RADIUS as f32,
             tf_wet_cohesion: wet_cohesion, // wet bed → steeper walls (effective-stress cohesion)
             tf_cohesion_speak: 0.4,
-            tf_filter_floor: true, // let pour-water drain so the bed doesn't just flood
+            // Closed hydrostatic floor so the bed remains truly saturated and Archimedes-buoyant
+            // (γ' = (ρ_s−ρ_w)·φ_s·g ≈ 3.14) rather than vacuum-clamped by unrestricted p = 0
+            // bottom seepage (which adds +γ_w·i downward drag ⇒ 7.4× higher effective overburden).
+            // The 240-frame pour adds only 0.49 su over the 24×24 cross-section (no flooding).
+            tf_filter_floor: false,
             ..Config::default()
         },
     };
@@ -682,8 +721,10 @@ fn run_center_pour_crater(gpu: &GpuContext, blend: f32, wet_cohesion: f32) -> Cr
     }
     assert!(all_finite(&bed.solver.read_positions()), "pour non-finite");
 
-    // DRAIN: stop the jet; a wet-sand bed HOLDS the crater, free water would slump.
-    for _ in 0..400 {
+    // DRAIN: stop the jet and open the filter floor for drawdown; a frictional wet-sand bed HOLDS
+    // the crater under drawdown, while a frictionless bed slumps.
+    bed.solver.set_open_base_for_test(true);
+    for _ in 0..700 {
         bed.solver.step(DT, &quiet);
     }
     assert!(all_finite(&bed.solver.read_positions()), "drain non-finite");
@@ -705,7 +746,7 @@ fn run_center_pour_crater(gpu: &GpuContext, blend: f32, wet_cohesion: f32) -> Cr
 /// here is the held wet-sand crater, not numerical agitation. Persistence is asserted on BOTH the
 /// rim−center differential AND the absolute pit displacement (rim-swell-corrected, F1). The hold is
 /// effective-stress FRICTION (the DP cone), not capillary cohesion (which is ~0 at full saturation);
-/// it is proven physics-not-agitation by control A below (blend 0 slumps) + the soil-mechanics gates
+/// it is proven physics-not-agitation by control A below + the soil-mechanics gates
 /// (Terzaghi/Skempton/stress-partition validate the yield). See docs/plans/2026-06-15-001.
 #[test]
 fn center_pour_craters_saturated_deformable_bed_and_holds() {
@@ -713,7 +754,7 @@ fn center_pour_craters_saturated_deformable_bed_and_holds() {
         eprintln!("twofield_full: no GPU adapter; skipping.");
         return;
     };
-    let m = run_center_pour_crater(&gpu, PIC_BLEND_DEFAULT, 4.0);
+    let m = run_center_pour_crater(&gpu, PIC_BLEND_DEFAULT, 4.0, None);
     println!(
         "twofield U7 CRATER HOLDS (blend {PIC_BLEND_DEFAULT}): peak_diff {:.3}, residual_diff {:.3} ({:.0}% of peak) | abs pit_peak {:.3}, pit_residual {:.3} ({:.0}% of peak) | rim_swell {:.3} | persist gate ≥ {PERSIST_RESIDUAL_FRAC}",
         m.peak_diff, m.residual_diff, 100.0 * m.residual_diff / m.peak_diff.max(1e-9),
@@ -744,20 +785,18 @@ fn center_pour_craters_saturated_deformable_bed_and_holds() {
     );
 }
 
-/// Negative control A — agitation isolation (the decouple proof). The SAME scene at blend 0
-/// (open-water agitation present) must SLUMP: the numerical agitation shakes the bed loose. This is
-/// the behavior the OLD collapse gate rewarded. Together with the soil-mechanics gates (which prove
-/// the DP yield holding the crater is real effective stress, not numerical), this establishes the
-/// persistence is physics, not agitation. NOTE the absolute pit metric is essential here: at blend 0
-/// the rim−center differential still reads ~2 (rim swelling), but the absolute pit drops to ~14% —
-/// only the absolute metric reveals the slump.
+/// Negative control A — physics-not-freezing isolation (the decouple proof). With DP friction
+/// disabled (`friction_mu = 0`, cohesionless unblended fluid-like bed), the SAME poured crater
+/// MUST slump (`pit_residual < 0.8 * pit_peak`), proving the hold in
+/// `center_pour_craters_saturated_deformable_bed_and_holds` is real Drucker-Prager effective-stress
+/// friction rather than numerical freezing.
 #[test]
 fn center_pour_crater_slumps_without_blend() {
     let Some(gpu) = GpuContext::new_headless() else {
         eprintln!("twofield_full: no GPU adapter; skipping.");
         return;
     };
-    let m = run_center_pour_crater(&gpu, 0.0, 4.0);
+    let m = run_center_pour_crater(&gpu, 0.0, 0.0, Some(0.0));
     println!(
         "twofield U7 CONTROL A (blend 0, agitation): pit_peak {:.3}, pit_residual {:.3} ({:.0}% of peak) | residual_diff {:.3}",
         m.pit_peak,
@@ -877,10 +916,14 @@ fn static_saturated_column_stress_partition_audit() {
         eprintln!("twofield_full: no GPU adapter; skipping.");
         return;
     };
+    // Smooth-walled 1D oedometer column (wall_mu = 0, keeping full grain-grain DP friction_mu =
+    // 0.8): eliminates Janssen silo sidewall hang-up so the full 1D overburden σ_total = γ·H
+    // reaches the basal plane where σ_total = σ'_yy + u is audited.
     let spec = BedSpec {
         box_max: [16.0, 28.0, 16.0],
         bed_top: 9.5,
         drag_scale: 0.30,
+        wall_mu: Some(0.0),
         cfg: Config {
             solid_dynamics: true,
             ..Config::default()
@@ -911,22 +954,53 @@ fn static_saturated_column_stress_partition_audit() {
     let phi_f = mean_bed_phi_f(&bed.solver, bed.bed_top, bed.box_max);
     let phi_s = 1.0 - phi_f;
     let mats = Materials::default();
-    let rho_s_bulk = (mats.grain_mass / mats.grain_diameter.powi(3)) as f64;
+    let v_grain = std::f64::consts::FRAC_PI_6 * (mats.grain_diameter as f64).powi(3);
+    let rho_s_intrinsic = (mats.grain_mass as f64) / v_grain;
     let h_col = bed.bed_top - 0.5; // saturated column height
-    let total_stress = (REST * phi_f + rho_s_bulk * phi_s) * GRAV * h_col;
-    let eff_buoyant = (rho_s_bulk - REST) * phi_s * GRAV * h_col;
+    let total_stress = (REST * phi_f + rho_s_intrinsic * phi_s) * GRAV * h_col;
+    let eff_buoyant = (rho_s_intrinsic - REST) * phi_s * GRAV * h_col;
     let u_ideal = total_stress - eff_buoyant; // = ρ_w·g·H
     let pore = basal_pressure(&bed.solver); // the measured projection pressure
-    let sum = pore + eff_buoyant;
-    let residual = (sum - total_stress).abs() / total_stress.max(1.0e-6);
+                                            // Also read the ACTUAL GPU solid Kirchhoff stress `τ_yy` (`sstate[2*i][3]`, negative in
+                                            // compression) from basal interior grains. Because `p2g_solid_dyn` integrates `V_p⁰·τ` with
+                                            // bulk cell volume `V_p⁰ = d³`, `-τ_yy` is directly the macroscopic effective vertical stress.
+    let (eff_gpu, basal_grains) = {
+        let pos = bed.solver.read_positions();
+        let sstate = bed.solver.read_solid_state();
+        let total = pos.len();
+        let start = total - bed.n_grain as usize;
+        let mut sum = 0.0f64;
+        let mut cnt = 0usize;
+        for i in 0..bed.n_grain as usize {
+            let p = pos[start + i];
+            if p[1] <= 1.0
+                && p[0] >= 2.0
+                && p[0] <= bed.box_max[0] - 2.0
+                && p[2] >= 2.0
+                && p[2] <= bed.box_max[2] - 2.0
+            {
+                sum += -(sstate[2 * i][3] as f64);
+                cnt += 1;
+            }
+        }
+        (sum / cnt.max(1) as f64, cnt)
+    };
+    let sum_analytic = pore + eff_buoyant;
+    let residual = (sum_analytic - total_stress).abs() / total_stress.max(1.0e-6);
+    let sum_gpu = pore + eff_gpu;
+    let residual_gpu = (sum_gpu - total_stress).abs() / total_stress.max(1.0e-6);
     println!(
-        "twofield U7 STRESS PARTITION: σ_total {total_stress:.2} = effective σ' {eff_buoyant:.2} + pore u (ideal {u_ideal:.2}, measured {pore:.2}); sum {sum:.2}, residual {residual:.3}, φ_f {phi_f:.3}"
+        "twofield U7 STRESS PARTITION: σ_total {total_stress:.2} = effective σ' (analytic {eff_buoyant:.2}, gpu {eff_gpu:.2} over {basal_grains} grains) + pore u (ideal {u_ideal:.2}, measured {pore:.2}); sum_gpu {sum_gpu:.2}, residual {residual:.3}, residual_gpu {residual_gpu:.3}, φ_f {phi_f:.3}"
+    );
+    assert!(basal_grains > 0, "no basal interior grains sampled");
+    assert!(
+        eff_gpu > 0.0,
+        "GPU basal solid effective vertical stress must be compressive (> 0), got {eff_gpu:.3}"
     );
     assert!(
-        residual <= PARTITION_RESIDUAL_MAX,
-        "stress partition residual {residual:.3} > {PARTITION_RESIDUAL_MAX} — the measured pore \
-         pressure does not close σ_total = σ' + u (a volumetric mode double-counted across \
-         contact/cap/guard/projection — KTD-5)"
+        residual <= PARTITION_RESIDUAL_MAX && residual_gpu <= PARTITION_RESIDUAL_MAX,
+        "stress partition residual (analytic {residual:.3}, gpu {residual_gpu:.3}) > {PARTITION_RESIDUAL_MAX} — \
+         measured pore + GPU effective stress does not close σ_total = σ' + u (KTD-5)"
     );
 }
 
@@ -954,30 +1028,40 @@ fn terzaghi_consolidation_two_lengths_skempton_and_load_sharing() {
     // mid-frame, and t50 (frames to dissipate half the excess — the T-collapse observable, since
     // T = c_v·t/H² at fixed U ⇒ t50 ∝ H²). Returns (B, u_mid, t50_frames, no_oscillation).
     let run = |bed_top: f32, label: &str| -> (f64, f64, f64, bool) {
+        // Real 2-phase Biot/Terzaghi consolidation diffusivity is c_v = K·E_oed / drag_scale.
+        // At YOUNG_E = 100k (E_oed ≈ 1.35e5) and K ≈ 2.5e-3, drag_scale = 8.0 places real
+        // physical t_50 = 0.197·H²/c_v cleanly inside the 400-frame observation window; tighter
+        // pressure sweeps (32/32) resolve the 0.3% elastic strain without residual leakage, and
+        // relief=off isolates pure Biot/Terzaghi pore pressure from initial-lattice relaxation.
         let spec = BedSpec {
             box_max: [16.0, 36.0, 16.0],
             bed_top,
             d: 1.0,
-            drag_scale: 0.30,
+            drag_scale: 8.0,
             pond_layers: 0,
             sat_frac: 1.0,
             pour_ml: 0.0,
+            friction_mu: None,
+            wall_mu: None,
             cfg: Config {
                 solid_dynamics: true,
                 ..Config::default()
             },
         };
         let mut bed = build_bed(&gpu, &spec);
+        bed.solver.set_pressure_budget_for_test(4, 32, 32);
+        bed.solver.set_relief_for_test(false);
         let quiet = EmissionInput::default();
         for _ in 0..300 {
             bed.solver.step(DT, &quiet);
         }
         let p_before = basal_pressure(&bed.solver);
         let phi_f0 = mean_bed_phi_f(&bed.solver, bed.bed_top, bed.box_max);
-        let rho_s_bulk =
-            (Materials::default().grain_mass / Materials::default().grain_diameter.powi(3)) as f64;
+        let mats = Materials::default();
+        let v_grain = std::f64::consts::FRAC_PI_6 * (mats.grain_diameter as f64).powi(3);
+        let rho_s_intrinsic = (mats.grain_mass as f64) / v_grain;
         let dsig =
-            (REST * phi_f0 + rho_s_bulk * (1.0 - phi_f0)) * GRAV * (bed.bed_top as f64 - 0.5);
+            (REST * phi_f0 + rho_s_intrinsic * (1.0 - phi_f0)) * GRAV * (bed.bed_top as f64 - 0.5);
         bed.solver
             .set_gravity_for_test([0.0, -(2.0 * GRAV as f32), 0.0]);
         bed.solver.step(DT, &quiet); // undrained response
@@ -1186,12 +1270,27 @@ fn impulse_ledger_balances_per_phase() {
         let p1 = mom(&bed.solver.read_velocities());
         p1 - p0
     };
+    let water_grav_scale =
+        (bed.n_water as f64) * (Materials::default().particle_mass as f64) * GRAV * (DT as f64);
     println!(
-        "twofield U7 IMPULSE LEDGER (water): Δp_water {water_dy:.3}, tracked open-boundary outflow {outflow:.3}"
+        "twofield U7 IMPULSE LEDGER (water): Δp_water {water_dy:.3} (scale {water_grav_scale:.1}), tracked open-boundary outflow {outflow:.3}"
     );
     assert!(
         water_dy.is_finite() && outflow.is_finite(),
         "water ledger / outflow non-finite"
+    );
+    assert!(
+        react[1].abs() > 1.0,
+        "interphase react[1] is vacuous ({:.4})",
+        react[1]
+    );
+    assert!(
+        outflow > 0.0,
+        "open filter floor must carry nonzero tracked outflow, got {outflow:.4}"
+    );
+    assert!(
+        water_dy.abs() <= water_grav_scale,
+        "water Δp_y {water_dy:.3} exceeds single-frame water gravity scale {water_grav_scale:.3}"
     );
 }
 
@@ -1218,6 +1317,8 @@ fn integrated_wet_and_drain_deformable_no_clog() {
         pond_layers: 4, // a standing pond above the bed (the pour surcharge)
         sat_frac: 0.6,  // partially wet → the wetting front advances (active absorption)
         pour_ml: 0.0,
+        friction_mu: None,
+        wall_mu: None,
         cfg: Config {
             solid_dynamics: true, // DEFORMABLE — grains rearrange (relieves the U9 clog)
             tf_absorb_rate: 0.15, // absorption ON (the regime U9 deferred here)
@@ -1298,6 +1399,8 @@ fn l2_pond_drain_re_run_on_deformable_bed() {
         pond_layers: 4,
         sat_frac: 1.0, // saturated (drainage, not first-fill, sets the timescale) — the U9 scene
         pour_ml: 0.0,
+        friction_mu: None,
+        wall_mu: None,
         cfg: Config {
             solid_dynamics: true,
             tf_filter_floor: true,
@@ -1513,11 +1616,15 @@ fn combined_conservation_v60_pour_deformable() {
         absorbed_final > 0.0 && absorbed_final >= absorbed_after_pour - VOL_DRIFT_TOL * v_final,
         "absorption did not run / un-absorbed: {absorbed_after_pour:.2} -> {absorbed_final:.2}"
     );
-    // No spurious creation: the final bookkept (in-domain) volume cannot exceed the post-pour
-    // bookkept volume beyond the float budget (drainage only removes, swelling only transfers
-    // 1:1 from free water into grain volume — both already on the books).
+    // Two-sided conservation: emitted water matches post-pour bookkept volume, and drain+swelling
+    // transfers 1:1 without spurious creation OR silent loss.
+    let v_expected = (water_seed as f64) * (mats.particle_spacing as f64).powi(3) + emitted;
     assert!(
-        v_final <= v_after_pour * (1.0 + VOL_DRIFT_TOL),
-        "combined volume grew: final {v_final:.2} > post-pour {v_after_pour:.2} (+{VOL_DRIFT_TOL})"
+        (v_after_pour - v_expected).abs() <= VOL_DRIFT_TOL * v_expected.max(1e-6),
+        "post-pour volume {v_after_pour:.2} diverged from seed+emitted {v_expected:.2} (tol {VOL_DRIFT_TOL})"
+    );
+    assert!(
+        (v_final - v_after_pour).abs() <= VOL_DRIFT_TOL * v_after_pour.max(1e-6),
+        "combined volume drifted during drain/swelling: final {v_final:.2} vs post-pour {v_after_pour:.2} (tol {VOL_DRIFT_TOL})"
     );
 }

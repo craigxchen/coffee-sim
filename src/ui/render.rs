@@ -2,6 +2,8 @@
 //! view, so the windowed app passes the swapchain view and a headless test passes an
 //! offscreen texture. Consumes only the canonical [`ParticleBuffers`].
 
+use std::sync::{Arc, Mutex, Weak};
+
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
@@ -17,10 +19,10 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const COLOR_MAX_SPEED: f32 = 25.0;
 
 // Center cross-section slice (v1 parity: a fixed orthographic z-slice into the corner inset).
-/// World-space vertical center of the slice ortho window.
-const CROSS_CENTER_Y: f32 = -0.5;
+/// World-space vertical center of the slice ortho window (covers full V60 cone + catch cup y ∈ [-8.2, +3.8]).
+const CROSS_CENTER_Y: f32 = -2.2;
 /// Ortho window height (world units); width = height × aspect.
-const CROSS_H: f32 = 7.4;
+const CROSS_H: f32 = 12.0;
 /// Inset aspect ratio (matches the `.cross-section-overlay` CSS box).
 const CROSS_ASPECT: f32 = 1.38;
 /// Half-thickness of the rendered z-slab (world units ≈ a couple of particle layers at the center).
@@ -35,7 +37,7 @@ struct CameraUniform {
     right: [f32; 4],
     up: [f32; 4],
     params: [f32; 4], // x = radius, y = inv color-max-speed
-    clip: [f32; 4],   // x = z_center, y = half_width, z = slab-enabled (>0.5), w = unused
+    clip: [f32; 4],   // x = z_center, y = half_width, z = slab-enabled, w = normalized moisture
 }
 
 #[repr(C)]
@@ -48,6 +50,14 @@ struct GizmoUniform {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct WireUniform {
     view_proj: [[f32; 4]; 4],
+}
+
+struct CachedParticleBgs {
+    /// Weak refs to the 5 bound storage buffers (pos, vel, phase, moisture_or_pos, chem_or_pos).
+    /// Holding `Weak` keeps allocations from being reused at the same address (ABA-safe).
+    keys: [Weak<wgpu::Buffer>; 5],
+    particle_bg: wgpu::BindGroup,
+    xsection_bg: wgpu::BindGroup,
 }
 
 pub struct Renderer {
@@ -74,6 +84,7 @@ pub struct Renderer {
     xsection_buf: wgpu::Buffer,
     particle_pipeline: wgpu::RenderPipeline,
     particle_bgl: wgpu::BindGroupLayout,
+    cached_bgs: Mutex<Option<CachedParticleBgs>>,
 
     gizmo_buf: wgpu::Buffer,
     gizmo_bg: wgpu::BindGroup,
@@ -124,6 +135,8 @@ impl Renderer {
                 storage_read_entry(1, wgpu::ShaderStages::VERTEX),
                 storage_read_entry(2, wgpu::ShaderStages::VERTEX),
                 storage_read_entry(3, wgpu::ShaderStages::VERTEX),
+                storage_read_entry(4, wgpu::ShaderStages::VERTEX),
+                storage_read_entry(5, wgpu::ShaderStages::VERTEX),
             ],
         });
         let particle_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -302,6 +315,7 @@ impl Renderer {
             xsection_buf,
             particle_pipeline,
             particle_bgl,
+            cached_bgs: Mutex::new(None),
             gizmo_buf,
             gizmo_bg,
             gizmo_pipeline,
@@ -373,8 +387,12 @@ impl Renderer {
         (x, y, w, h)
     }
 
-    /// Set the render-radius multiplier for grain particles (1.0 = same as water). Use when grains
-    /// are coarser than the water (e.g. a porous sand wall) so they draw at their true size.
+    /// Update particle size when switching to a solver with a different parcel spacing.
+    pub fn set_particle_radius(&mut self, radius: f32) {
+        self.radius = radius.max(0.0);
+    }
+
+    /// Set the render-radius multiplier for grains relative to water.
     pub fn set_grain_radius_scale(&mut self, scale: f32) {
         self.grain_radius_scale = scale;
     }
@@ -404,9 +422,14 @@ impl Renderer {
         let fwd = (camera.target - eye).normalize_or_zero();
         let right = fwd.cross(Vec3::Y).normalize_or_zero();
         let up = right.cross(fwd).normalize_or_zero();
+        let has_chem = if particles.concentration.is_some() {
+            1.0
+        } else {
+            0.0
+        };
         let cam_u = CameraUniform {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
-            right: [right.x, right.y, right.z, 0.0],
+            right: [right.x, right.y, right.z, has_chem],
             up: [up.x, up.y, up.z, 0.0],
             params: [
                 self.radius,
@@ -414,7 +437,16 @@ impl Renderer {
                 self.grain_radius_scale,
                 self.moisture_inv_cap,
             ],
-            clip: [0.0; 4], // main pass: slab clip disabled
+            clip: [
+                0.0,
+                0.0,
+                0.0,
+                if particles.moisture.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
         };
         self.queue
             .write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&cam_u));
@@ -453,23 +485,32 @@ impl Renderer {
         );
         let xs_u = CameraUniform {
             view_proj: (xs_proj * xs_view).to_cols_array_2d(),
-            right: [1.0, 0.0, 0.0, 0.0],
+            right: [1.0, 0.0, 0.0, has_chem],
             up: [0.0, 1.0, 0.0, 0.0],
             params: cam_u.params,
-            clip: [0.0, CROSS_HALF_WIDTH, 1.0, 0.0], // z_center=0, half_width, slab enabled
+            clip: [0.0, CROSS_HALF_WIDTH, 1.0, cam_u.clip[3]],
         };
         self.queue
             .write_buffer(&self.xsection_buf, 0, bytemuck::bytes_of(&xs_u));
 
-        // Both the main and cross-section passes bind the same particle storage buffers; only the
-        // camera uniform differs (perspective vs. orthographic+slab).
-        let make_bg = |label: &str, uniform: &wgpu::Buffer| {
-            particles
-                .position
-                .as_ref()
-                .zip(particles.velocity.as_ref())
-                .zip(particles.phase_tag.as_ref())
-                .map(|((pos, vel), phase)| {
+        // Reuse cached particle bind groups whenever the 5 storage buffer identities match.
+        let mut cache_guard = self.cached_bgs.lock().expect("render bg cache poisoned");
+        let has_bgs = if let (Some(pos), Some(vel), Some(phase)) = (
+            particles.position.as_ref(),
+            particles.velocity.as_ref(),
+            particles.phase_tag.as_ref(),
+        ) {
+            let moist = particles.moisture.as_ref().unwrap_or(pos);
+            let chem = particles.concentration.as_ref().unwrap_or(pos);
+            let current = [pos, vel, phase, moist, chem];
+            let cache_hit = cache_guard.as_ref().is_some_and(|c| {
+                c.keys
+                    .iter()
+                    .zip(current.iter())
+                    .all(|(w, a)| w.as_ptr() == Arc::as_ptr(a))
+            });
+            if !cache_hit {
+                let make_bg = |label: &str, uniform: &wgpu::Buffer| {
                     self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some(label),
                         layout: &self.particle_bgl,
@@ -490,12 +531,35 @@ impl Renderer {
                                 binding: 3,
                                 resource: phase.as_entire_binding(),
                             },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                // Fallback buffer is never sampled when clip.w == 0.
+                                resource: moist.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                // Fallback buffer is never sampled when right.w == 0.
+                                resource: chem.as_entire_binding(),
+                            },
                         ],
                     })
-                })
+                };
+                *cache_guard = Some(CachedParticleBgs {
+                    keys: [
+                        Arc::downgrade(pos),
+                        Arc::downgrade(vel),
+                        Arc::downgrade(phase),
+                        Arc::downgrade(moist),
+                        Arc::downgrade(chem),
+                    ],
+                    particle_bg: make_bg("particle-bg", &self.camera_buf),
+                    xsection_bg: make_bg("xsection-bg", &self.xsection_buf),
+                });
+            }
+            true
+        } else {
+            false
         };
-        let particle_bg = make_bg("particle-bg", &self.camera_buf);
-        let xsection_bg = make_bg("xsection-bg", &self.xsection_buf);
 
         let mut enc = self
             .device
@@ -526,11 +590,11 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if let (Some(bg), n) = (&particle_bg, particles.particle_count) {
-                if n > 0 {
+            if has_bgs && particles.particle_count > 0 {
+                if let Some(cached) = cache_guard.as_ref() {
                     pass.set_pipeline(&self.particle_pipeline);
-                    pass.set_bind_group(0, bg, &[]);
-                    pass.draw(0..6, 0..n);
+                    pass.set_bind_group(0, &cached.particle_bg, &[]);
+                    pass.draw(0..6, 0..particles.particle_count);
                 }
             }
         }
@@ -601,10 +665,10 @@ impl Renderer {
         // Pass 4: center cross-section slice into the corner inset (v1 parity). Keeps the existing
         // color, clears depth for its own sort, restricts rasterization to the inset viewport, and
         // reuses the particle pipeline with the orthographic + slab-clip uniform.
-        if self.xsection_enabled {
-            if let (Some(bg), n) = (&xsection_bg, particles.particle_count) {
+        if self.xsection_enabled && has_bgs && particles.particle_count > 0 {
+            if let Some(cached) = cache_guard.as_ref() {
                 let (x, y, w, h) = self.inset_rect();
-                if n > 0 && w >= 1.0 && h >= 1.0 {
+                if w >= 1.0 && h >= 1.0 {
                     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("cross-section"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -623,11 +687,12 @@ impl Renderer {
                     });
                     pass.set_viewport(x, y, w, h, 0.0, 1.0);
                     pass.set_pipeline(&self.particle_pipeline);
-                    pass.set_bind_group(0, bg, &[]);
-                    pass.draw(0..6, 0..n);
+                    pass.set_bind_group(0, &cached.xsection_bg, &[]);
+                    pass.draw(0..6, 0..particles.particle_count);
                 }
             }
         }
+        drop(cache_guard);
 
         self.queue.submit(Some(enc.finish()));
     }

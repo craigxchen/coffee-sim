@@ -7,6 +7,7 @@
 //! tables land in later steps; their target values from v1 are recorded in `KEEP.md`.
 
 pub mod cohesion;
+pub mod degassing;
 pub mod extraction;
 pub mod fines;
 pub mod permeability;
@@ -62,6 +63,9 @@ pub struct Materials {
     /// Grain/water density ratio `ρ_s/ρ_w`. Converts absorbed water mass into the grain's swelling
     /// volume so absorption conserves volume (fluid lost = solid gained).
     pub rho_ratio: f32,
+    /// Fraction ∈ `[0, 1]` of absorbed water volume that expands a grain's external envelope
+    /// (remainder fills roasted coffee's internal cellular micropores). Default `0.20`.
+    pub swelling_fraction: f32,
     /// Saturation `s ∈ [0,1]` at the cohesion-curve peak (~0.4; capillary bridges are strongest at
     /// partial saturation, collapse at full saturation). See [`cohesion::for_saturation`].
     pub s_peak: f32,
@@ -84,6 +88,11 @@ pub struct Materials {
     pub soluble_fraction: f32,
     /// Reference grind diameter for the surface-area factor (`area ∝ d_ref/d_p`).
     pub d_ref: f32,
+    /// Physical coffee grind diameter (µm; default 450 µm medium-fine, `KEEP.md` §1). Decouples
+    /// physical grind size (Moroney extraction & Kozeny–Carman scaling) from numerical parcel size.
+    pub grind_diameter_um: f32,
+    /// Intragranular pore → external liquid washout rate constant (1/s) at `d_ref`.
+    pub k_pore_exch: f32,
     /// Flux half-saturation for the flow→extraction bridge `u/(u+u_half)`.
     pub u_half: f32,
     /// Moisture-gate onset saturation (a grain below this is too dry to extract).
@@ -96,6 +105,12 @@ pub struct Materials {
     pub h_amb: f32,
     pub t_amb: f32,
     pub pour_t: f32,
+
+    // --- CO₂ bloom degassing ---
+    /// Roast freshness `∈ [0, 1]` (`1.0` = fresh roast with full CO₂ bloom, `0.2` = stale).
+    pub freshness: f32,
+    /// CO₂ degassing rate constant (1/s) at reference temperature (~0.06 s⁻¹ ⇒ ~35–45 s bloom).
+    pub k_degas: f32,
 
     // --- fines migration (Phase 6) ---
     /// Fraction of a grain's volume that is detachable fines (the seeded per-grain inventory =
@@ -131,6 +146,7 @@ impl Default for Materials {
             // near 40% saturation. c_max starts at 0 (no wet cohesion until calibrated).
             r_max: 1.5,
             rho_ratio: 1.3,
+            swelling_fraction: wetting::DEFAULT_SWELLING_FRACTION,
             s_peak: 0.4,
             c_max: 0.0,
             // Extraction/thermal (Phase 1.5) — KEEP.md §1 kinetics + a normalized thermal scale.
@@ -144,14 +160,18 @@ impl Default for Materials {
             fast_fraction: 0.30,
             soluble_fraction: 0.28,
             d_ref: 1.0,
+            grind_diameter_um: extraction::DEFAULT_GRIND_DIAMETER_UM,
+            k_pore_exch: extraction::DEFAULT_K_PORE_EXCH,
             u_half: 1.0,
             s_on: 0.1,
             kappa: 2.0,
             cp_water: 1.0,
-            cp_grain: 1.0,
+            cp_grain: 0.38,
             h_amb: 0.02,
             t_amb: 0.85,
             pour_t: 1.0,
+            freshness: 1.0,
+            k_degas: degassing::DEFAULT_K_DEGAS,
             // Fines OFF by default (like absorb_rate/extract_rate): a brew scene opts in by setting
             // fines_fraction > 0 alongside Config.fines_rate > 0.
             fines_fraction: 0.0,

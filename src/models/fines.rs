@@ -39,6 +39,11 @@ pub fn fines_seed(grain_volume: f32, fines_fraction: f32) -> f32 {
 pub const RELEASE_COEF: f32 = 1.0;
 pub const STRAIN_COEF: f32 = 1.0;
 
+/// Critical erosion flux threshold (reduced sim units): below this Darcy flux, fines do not
+/// scour loose from grains (`release_fraction_thresholded == 0`), while straining still captures
+/// suspended fines onto the bed.
+pub const CRIT_FLUX: f32 = 0.25;
+
 /// Per-step transfer fraction for a flow-driven fines process: `1 − e^{−coef·rate·(flux/crit)·dt}`
 /// ∈ `[0,1)`. Both release and straining scale with the local Darcy flux normalized by `crit_flux`,
 /// so a stagnant bed neither releases nor strains (no transfer at zero flux), and a very large
@@ -47,6 +52,31 @@ pub const STRAIN_COEF: f32 = 1.0;
 #[inline]
 pub fn flow_fraction(flux: f32, crit_flux: f32, rate: f32, dt: f32, coef: f32) -> f32 {
     let x = coef.max(0.0) * rate.max(0.0) * (flux.max(0.0) / crit_flux.max(EPS)) * dt.max(0.0);
+    1.0 - (-x).exp()
+}
+
+/// Thresholded scour (mobilization) fraction: `1 − exp(−RELEASE_COEF · rate · max(flux − crit_flux, 0) / crit_flux · dt)`.
+/// Subcritical seepage (`flux ≤ crit_flux`) does not erode lodged fines; supercritical flow
+/// mobilizes fines monotonically with excess shear.
+#[inline]
+pub fn release_fraction_thresholded(flux: f32, crit_flux: f32, rate: f32, dt: f32) -> f32 {
+    let c = crit_flux.max(EPS);
+    let excess = (flux - c).max(0.0);
+    let x = RELEASE_COEF * rate.max(0.0) * (excess / c) * dt.max(0.0);
+    1.0 - (-x).exp()
+}
+
+/// Deep-bed filtration straining (deposition) fraction:
+/// `1 − exp(−STRAIN_COEF · rate · (flux / (flux + crit_flux)) · dt)`.
+/// Zero at rest, dominates over release at subcritical flow (`0 < flux ≤ crit_flux`) so fines
+/// preferentially lodge in low-velocity / converging filter zones, and saturates at high shear
+/// where supercritical release overtakes it.
+#[inline]
+pub fn strain_fraction_filtered(flux: f32, crit_flux: f32, rate: f32, dt: f32) -> f32 {
+    let u = flux.max(0.0);
+    let c = crit_flux.max(EPS);
+    let eff = u / (u + c);
+    let x = STRAIN_COEF * rate.max(0.0) * eff * dt.max(0.0);
     1.0 - (-x).exp()
 }
 
@@ -87,5 +117,30 @@ mod tests {
             frac < 1e-4,
             "huge crit_flux should freeze transfer, got {frac}"
         );
+    }
+
+    #[test]
+    fn thresholded_release_and_straining_separate_deposition_from_scour() {
+        let (crit, rate, dt) = (CRIT_FLUX, 2.0, 1.0 / 60.0);
+        // At rest: neither release nor straining.
+        assert_eq!(release_fraction_thresholded(0.0, crit, rate, dt), 0.0);
+        assert_eq!(strain_fraction_filtered(0.0, crit, rate, dt), 0.0);
+        // Subcritical flow: zero scour, positive straining (net deposition).
+        assert_eq!(
+            release_fraction_thresholded(0.5 * crit, crit, rate, dt),
+            0.0
+        );
+        assert_eq!(release_fraction_thresholded(crit, crit, rate, dt), 0.0);
+        assert!(strain_fraction_filtered(0.5 * crit, crit, rate, dt) > 0.0);
+        // Supercritical high flow: scour overtakes saturating straining.
+        let high_rel = release_fraction_thresholded(4.0 * crit, crit, rate, dt);
+        let high_str = strain_fraction_filtered(4.0 * crit, crit, rate, dt);
+        assert!(
+            high_rel > high_str,
+            "supercritical scour ({high_rel}) should exceed straining ({high_str})"
+        );
+        // Huge crit_flux still freezes both.
+        assert_eq!(release_fraction_thresholded(5.0, 1.0e6, rate, dt), 0.0);
+        assert!(strain_fraction_filtered(5.0, 1.0e6, rate, dt) < 1.0e-4);
     }
 }

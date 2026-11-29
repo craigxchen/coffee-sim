@@ -17,6 +17,9 @@ const APPROACH_SCALE: f32 = 0.5;
 const DENSITY_W: f32 = 0.25;
 const AFFINE_DAMP_K: f32 = 0.75;
 const GRAD_M_EPS: f32 = 1.0e-6;
+const DENS_SLOW_LO: f32 = 0.10;
+const DENS_SLOW_HI: f32 = 0.80;
+const FLIP_MAX_FRAME_PIC: f32 = 0.18;
 
 /// WGSL `smoothstep(edge0, edge1, x)` (the std GLSL/WGSL Hermite form). Rust std has no
 /// equivalent, so it is hand-rolled here to match the shader exactly.
@@ -28,6 +31,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 /// The exact `g2p_water` U2 strength curve, given the gathered per-particle state and the
 /// `flip` lanes `(c_surface, density_gate, div_scale, _)`. `particle_mass` matches the shader's
 /// `params.particle_mass`. Returns `(c, affine_keep)`.
+#[allow(clippy::too_many_arguments)] // Keep this test oracle's inputs aligned with the shader.
 fn dissipation_c(
     v_own: [f32; 3],
     v_grid: [f32; 3],
@@ -56,11 +60,13 @@ fn dissipation_c(
     } else {
         0.0
     };
+    let v_grid_len = (v_grid[0] * v_grid[0] + v_grid[1] * v_grid[1] + v_grid[2] * v_grid[2]).sqrt();
+    let slow = 1.0 - smoothstep(DENS_SLOW_LO, DENS_SLOW_HI, v_grid_len);
     let dens_c = smoothstep(
         density_gate,
         density_gate + DENSITY_W,
         m_local / (8.0 * particle_mass),
-    );
+    ) * slow;
     let c = c_surface.max(merge).max(dens_c).clamp(c_surface, 1.0);
     let affine_keep = 1.0 - AFFINE_DAMP_K * (1.0 - c);
     (c, affine_keep)
@@ -246,4 +252,70 @@ fn disabled_sentinel_collapses_to_pure_pic() {
             "disabled ⇒ affine_keep=1 (C unchanged), got {keep}"
         );
     }
+}
+
+/// Synced with `transfers.wgsl` (`* slow`): a dense SLOW pool reads high `c` (damped), whereas
+/// a dense FAST pour stream (`|v_grid| >= DENS_SLOW_HI`) reads `c = c_surface` (stays lively).
+#[test]
+fn dense_slow_gate_damps_calm_pool_but_not_fast_stream() {
+    let m_dense = 8.0 * MASS; // m_local / (8 * mass) = 1.0 > density_gate + DENSITY_W
+    let (c_slow, _) = dissipation_c(
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        m_dense,
+        0.0,
+        MASS,
+        C_SURFACE,
+        DENSITY_GATE,
+        DIV_SCALE,
+    );
+    let (c_fast, _) = dissipation_c(
+        [0.0, -5.0, 0.0],
+        [0.0, -5.0, 0.0],
+        [0.0, 0.0, 0.0],
+        m_dense,
+        0.0,
+        MASS,
+        C_SURFACE,
+        DENSITY_GATE,
+        DIV_SCALE,
+    );
+    assert!(c_slow > 0.99, "dense slow pool must damp (got {c_slow})");
+    assert!(
+        (c_fast - C_SURFACE).abs() < 1e-6,
+        "dense fast stream must not be bulk-damped (got {c_fast})"
+    );
+}
+
+/// Mirror of the substep-invariant `c_eff` mapping in `transfers.wgsl`:
+/// running 7 water substeps/frame (`dt = 1/420`) must produce the exact same per-frame PIC
+/// smoothing as 1 substep/frame (`dt = 1/60`), and keep cup water ≥ 82% FLIP/frame instead of
+/// 7× pure-PIC honey viscosity.
+#[test]
+fn substep_invariant_flip_keeps_cup_water_lively() {
+    let eff = |c: f32, c_surface: f32, dt: f32| -> f32 {
+        if c_surface >= 1.0 {
+            return 1.0;
+        }
+        let frac = (c - c_surface) / (1.0 - c_surface).max(1.0e-6);
+        let c_frame = c_surface + (c_surface.max(FLIP_MAX_FRAME_PIC) - c_surface) * frac;
+        let dt_frame = (60.0 * dt).clamp(0.0, 1.0);
+        1.0 - (1.0 - c_frame).max(0.0).powf(dt_frame)
+    };
+    let c_sub = eff(1.0, 0.02, 1.0 / 420.0);
+    let remain_7 = (1.0 - c_sub).powi(7);
+    let remain_1 = 1.0 - eff(1.0, 0.02, 1.0 / 60.0);
+    assert!(
+        (remain_7 - remain_1).abs() < 1e-5,
+        "7 substeps must match 1 frame: {remain_7} vs {remain_1}"
+    );
+    assert!(
+        remain_7 >= 0.80,
+        "cup pool must retain >=80% FLIP per frame, got {remain_7}"
+    );
+    assert!(
+        (eff(1.0, 1.0, 1.0 / 420.0) - 1.0).abs() < 1e-7,
+        "disabled sentinel stays pure-APIC"
+    );
 }

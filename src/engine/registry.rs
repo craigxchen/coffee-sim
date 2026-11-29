@@ -9,11 +9,9 @@ use std::collections::HashMap;
 use crate::engine::scene::Scene;
 use crate::models::Materials;
 use crate::solvers::base::{Solver, SolverInfo};
+use crate::solvers::mac::MacSolver;
 use crate::solvers::noop::{NoopSolverA, NoopSolverB};
-use crate::solvers::pbmpm::PbmpmSolver;
-use crate::solvers::seam::SeamSolver;
 use crate::solvers::twofield::TwofieldSolver;
-use crate::solvers::xpbd::XpbdSolver;
 use crate::utils::config::Config;
 use crate::utils::gpu::GpuContext;
 
@@ -25,10 +23,9 @@ const SOLVERS_JSON: &str = include_str!("solvers.json");
 pub enum SolverId {
     NoopA,
     NoopB,
-    Xpbd,
     Twofield,
-    Pbmpm,
-    Seam,
+    Mac,
+    MacGpu,
 }
 
 impl SolverId {
@@ -36,10 +33,9 @@ impl SolverId {
         match self {
             SolverId::NoopA => "noop_a",
             SolverId::NoopB => "noop_b",
-            SolverId::Xpbd => "xpbd",
             SolverId::Twofield => "twofield",
-            SolverId::Pbmpm => "pbmpm",
-            SolverId::Seam => "seam",
+            SolverId::Mac => "mac",
+            SolverId::MacGpu => "mac_gpu",
         }
     }
 
@@ -48,10 +44,9 @@ impl SolverId {
         &[
             SolverId::NoopA,
             SolverId::NoopB,
-            SolverId::Xpbd,
             SolverId::Twofield,
-            SolverId::Pbmpm,
-            SolverId::Seam,
+            SolverId::Mac,
+            SolverId::MacGpu,
         ]
     }
 }
@@ -95,10 +90,11 @@ pub fn build_solver(
     match id {
         SolverId::NoopA => Box::new(NoopSolverA::build(scene, mats, cfg, gpu)),
         SolverId::NoopB => Box::new(NoopSolverB::build(scene, mats, cfg, gpu)),
-        SolverId::Xpbd => Box::new(XpbdSolver::build(scene, mats, cfg, gpu)),
         SolverId::Twofield => Box::new(TwofieldSolver::build(scene, mats, cfg, gpu)),
-        SolverId::Pbmpm => Box::new(PbmpmSolver::build(scene, mats, cfg, gpu)),
-        SolverId::Seam => Box::new(SeamSolver::build(scene, mats, cfg, gpu)),
+        SolverId::Mac => Box::new(MacSolver::build(scene, mats, cfg, gpu)),
+        SolverId::MacGpu => Box::new(crate::solvers::mac_gpu::MacGpuSolver::build(
+            scene, mats, cfg, gpu,
+        )),
     }
 }
 

@@ -18,6 +18,17 @@ pub fn w_poly6(r: f32, h: f32) -> f32 {
     coeff * t * t * t
 }
 
+/// Spiky smoothing kernel `W_spiky(r, h)` for `0 ≤ r < h`, else 0.
+/// `W_spiky(r, h) = 15 / (π h⁶) · (h − r)³`.
+pub fn w_spiky(r: f32, h: f32) -> f32 {
+    if r >= h || r < 0.0 {
+        return 0.0;
+    }
+    let coeff = 15.0 / (PI * h.powi(6));
+    let t = h - r;
+    coeff * t * t * t
+}
+
 /// Magnitude of the spiky kernel gradient for `0 < r ≤ h`, else 0.
 /// `|∇W(r,h)| = 45/(π h⁶) · (h − r)²`.
 pub fn spiky_grad_mag(r: f32, h: f32) -> f32 {
@@ -29,14 +40,15 @@ pub fn spiky_grad_mag(r: f32, h: f32) -> f32 {
     coeff * t * t
 }
 
-/// Spiky kernel gradient vector `∇_i W(x_i − x_j, h)` (points from j toward i).
-/// `d = x_i − x_j`. Returns zero for `r ≥ h` or `r == 0` (degenerate — caller jitters/clamps).
+/// Spiky kernel gradient vector `∇_i W_spiky(x_i − x_j, h)` (points inward toward `j`, i.e.
+/// negative along `d = x_i − x_j`, because `W_spiky` decreases with distance `r`; matches
+/// `xpbd/common.wgsl::spiky_grad`). Returns zero for `r ≥ h` or `r == 0`.
 pub fn spiky_grad(d: [f32; 3], h: f32) -> [f32; 3] {
     let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     if r >= h || r <= 0.0 {
         return [0.0, 0.0, 0.0];
     }
-    let m = spiky_grad_mag(r, h) / r; // includes the 1/r from normalizing d
+    let m = -spiky_grad_mag(r, h) / r; // negative: dW/dr < 0; includes 1/r from normalizing d
     [m * d[0], m * d[1], m * d[2]]
 }
 
@@ -81,9 +93,32 @@ mod tests {
         assert!(spiky_grad_mag(0.5, h) > 0.0);
         assert_eq!(spiky_grad_mag(h, h), 0.0);
         assert_eq!(spiky_grad_mag(h + 0.1, h), 0.0);
-        // Gradient points outward along d (from j to i).
+        // Gradient points inward toward j (negative along d = x_i − x_j).
         let g = spiky_grad([0.5, 0.0, 0.0], h);
-        assert!(g[0] > 0.0 && g[1] == 0.0 && g[2] == 0.0);
+        assert!(g[0] < 0.0 && g[1] == 0.0 && g[2] == 0.0, "got {g:?}");
+    }
+
+    #[test]
+    fn spiky_grad_matches_finite_difference_of_w_spiky() {
+        let h = 2.0;
+        let eps = 1.0e-4;
+        for d in [[0.5, 0.0, 0.0], [0.3, -0.4, 0.6], [-0.8, 0.7, -0.5]] {
+            let g = spiky_grad(d, h);
+            for axis in 0..3 {
+                let mut dp = d;
+                let mut dm = d;
+                dp[axis] += eps;
+                dm[axis] -= eps;
+                let rp = (dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2]).sqrt();
+                let rm = (dm[0] * dm[0] + dm[1] * dm[1] + dm[2] * dm[2]).sqrt();
+                let fd = (w_spiky(rp, h) - w_spiky(rm, h)) / (2.0 * eps);
+                assert!(
+                    (g[axis] - fd).abs() < 1.0e-3 * fd.abs().max(1.0),
+                    "axis {axis} at {d:?}: analytic {} vs fd {fd}",
+                    g[axis]
+                );
+            }
+        }
     }
 
     #[test]

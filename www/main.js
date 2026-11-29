@@ -78,7 +78,10 @@ async function bootstrap() {
   try {
     await init();
     app = await CoffeeSimApp.create(canvas);
-    app.loadCenterPour();
+    const requestedSolver = new URLSearchParams(location.search).get("solver");
+    if (requestedSolver && requestedSolver !== app.activeSolver()) {
+      app.setSolver(requestedSolver);
+    }
     populateSolverSelect();
     syncControlDefaultsFromSim();
     applyWaterVelocityControl();
@@ -166,8 +169,8 @@ function installListeners() {
     let [nx, nz] = [spoutX, spoutZ];
     if (e.key === "ArrowLeft") nx -= step;
     else if (e.key === "ArrowRight") nx += step;
-    else if (e.key === "ArrowDown") nz -= step;
     else if (e.key === "ArrowUp") nz += step;
+    else if (e.key === "ArrowDown") nz -= step;
     else return;
     e.preventDefault();
     setSpoutPlaneValue(nx, nz);
@@ -253,12 +256,14 @@ async function preflightWebGpu() {
 }
 
 function animate(timestamp) {
-  if (!lastFrameTime) lastFrameTime = timestamp;
-  const wallFrameTime = Math.min((timestamp - lastFrameTime) / 1000, 0.05);
+  const firstFrame = !lastFrameTime;
+  const rawDt = firstFrame ? FIXED_STEP : Math.max((timestamp - lastFrameTime) / 1000, 0);
+  const wallFrameTime = Math.min(rawDt, 0.05);
+  const simDt = Math.min(rawDt, 1 / 30);
   lastFrameTime = timestamp;
 
-  applyKeyboardPan(FIXED_STEP);
-  if (!paused) app.stepFrame(FIXED_STEP);
+  applyKeyboardPan(simDt);
+  if (!paused && simDt > 0) app.stepFrame(simDt);
   app.render();
   updateViewCube();
   updateFps(wallFrameTime);
@@ -314,6 +319,13 @@ function updateFps(frameTime) {
 
 function syncUi() {
   if (!app) return;
+  canvas.dataset.physicsDispatches = String(app.computeDispatches());
+  const seconds = app.simulatedSeconds();
+  const progress = document.getElementById("simulation-progress");
+  progress.hidden = seconds < 0;
+  document.getElementById("simulation-seconds").textContent = `${seconds.toFixed(1)}s`;
+  const pending = app.pendingSeconds();
+  document.getElementById("simulation-backlog").textContent = pending > 0.05 ? `${pending.toFixed(1)}s queued` : "Up to date";
   particleLabel.textContent = app.particleCount().toLocaleString();
   waterVelocityValue.textContent = `${app.waterVelocityMetersPerSecond().toFixed(2)} m/s`;
   spoutHeightValue.textContent = Number(spoutHeightInput.value).toFixed(1);

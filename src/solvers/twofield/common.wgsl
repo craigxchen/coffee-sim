@@ -23,8 +23,8 @@ const PHASE_SOLID: u32 = 1u;
 
 // Byte-identical to the Rust `Params` (272 bytes after the U1 `flip` vec4; vec4-aligned tail).
 struct Params {
-    box_min: vec4<f32>,     // simulation domain (w unused)
-    box_max: vec4<f32>,     // (w unused)
+    box_min: vec4<f32>,     // simulation domain (.w = dt_solid for decoupled solid subcycling)
+    box_max: vec4<f32>,     // (.w = swelling_fraction from Materials::swelling_fraction)
     gravity: vec4<f32>,     // (w unused)
     grid_origin: vec4<f32>, // .xyz = world position of node (0,0,0); .w = cell size h
     grid_dims: vec4<u32>,   // nx, ny, nz, num_nodes (= nx·ny·nz)
@@ -121,13 +121,49 @@ struct Params {
 // ≪ the 2^13 fixed-point ceiling.
 @group(0) @binding(25) var<storage, read_write> grid_moist: array<atomic<i32>>;
 
-// Seam-blend reaction hook (docs/plans/2026-07-09-002 U3; only bound by `seam_inject`, only
-// dispatched when a seam attaches its ledger). `seam_reaction_in` is the WATER solver's
-// per-node bed-BC impulse ledger (pbmpm binding 18; SEAM_IMPULSE_SCALE = 2^12 fixed point —
-// a coarser scale than FP_SCALE, see pbmpm common.wgsl). `seam_uni.x` = the pre-computed
-// conversion (FP_SCALE / SEAM_IMPULSE_SCALE) / substeps, refreshed by the host each frame.
-@group(0) @binding(28) var<storage, read_write> seam_reaction_in: array<atomic<i32>>;
-@group(0) @binding(29) var<uniform> seam_uni: vec4<f32>;
+// Brew chemistry, thermal, CO₂ bloom & fines uniform parameters (reuses binding 28).
+struct ChemParams {
+    // (extract_rate * k0_fast, extract_rate * k0_slow, extract_rate * k_pore_exch, c_sat)
+    ext0: vec4<f32>,
+    // (grind_diameter_um, d_ref_um = 450.0, ea_over_r, t_ref)
+    ext1: vec4<f32>,
+    // (u_half, s_on, v_pore, extract_on)
+    ext2: vec4<f32>,
+    // (kappa, cp_water, cp_grain, h_amb)
+    therm: vec4<f32>,
+    // (t_amb, pour_t, brew_on, fines_on)
+    therm2: vec4<f32>,
+    // (k_degas, freshness, fines_rate, fines_crit_flux)
+    gas_fines: vec4<f32>,
+    // (fines_seed_baseline, gas_vol_per_grain, corey_exp, gas_shield_alpha)
+    gas_fines2: vec4<f32>,
+};
+@group(0) @binding(28) var<uniform> chem_params: ChemParams;
+// Indirect workgroup counts for 4×4×4 active-tile dispatch:
+//   [0..2] = (active_cell_tiles, 1, 1), [3] = pad
+//   [4..6] = (active_node_tiles, 1, 1), [7] = pad
+@group(0) @binding(29) var<storage, read_write> tile_args: array<atomic<u32>>;
+// Pre-force decoded water grid velocity snapshot (written by grid_update, read by g2p_water for
+// true FLIP Δv_grid = v_grid − v_old_grid when c_surface < 1.0).
+@group(0) @binding(30) var<storage, read_write> grid_vel_old: array<vec4<f32>>;
+// Per-grain auxiliary brew state (solid-local index i = p - (particle_count - solid_count)):
+//   .x = gas_rem (initial_gas(freshness)), .y = fines_mobile, .z = fines_strained,
+//   .w = contact_t (wet-contact bloom clock for hydrophobic absorption ramp).
+@group(0) @binding(31) var<storage, read_write> grain_aux: array<vec4<f32>>;
+// Chemistry fixed-point atomic accumulator (4 lanes per node):
+//   Phase A (chem_p2g): [sol_w, H_w, C_g, H_g] -> decoded & cleared in chem_grid_solve
+//   Phase B (chem_grain_step): [d_sol_w, d_gas_vol, d_fines_rel, 0] -> gathered in chem_water_gather / gas_advect_vent
+@group(0) @binding(32) var<storage, read_write> grid_chem_fp: array<atomic<i32>>;
+// Decoded per-node chemistry/thermal exchange fields:
+//   .x = c_ext_n, .y = dT_w_n, .z = dT_g_n, .w = strained_per_sv_n
+@group(0) @binding(33) var<storage, read_write> grid_chem: array<vec4<f32>>;
+// Persistent per-node CO₂ gas & fines field (ping-ponged by gas_advect_vent):
+//   .x = gas_vol, .y = fines_delta_vol, .z = f_str_n, .w = s_gas
+@group(0) @binding(34) var<storage, read_write> grid_gas_fines: array<vec4<f32>>;
+@group(0) @binding(35) var<storage, read_write> grid_gas_fines_dst: array<vec4<f32>>;
+// Compacted 4×4×4 active tile indices: [0..num_cell_tiles) = active cell tiles,
+// [num_cell_tiles..num_cell_tiles+num_node_tiles) = active node tiles.
+@group(0) @binding(36) var<storage, read_write> active_tiles: array<u32>;
 
 // --- fixed-point encoding (KEEP.md §3 pattern, headroom re-validated for U2) -----------------
 //
@@ -230,6 +266,11 @@ fn sdf_closest_on_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> SegCP {
     return SegCP(a + ab * tc, t > SDF_EPS && t < 1.0 - SDF_EPS);
 }
 
+fn inward_segment_normal(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let ab = b - a;
+    return sdf_normalize2(vec2<f32>(-ab.y, ab.x));
+}
+
 fn cone_cavity(prim: Primitive, p: vec3<f32>) -> SolidHit {
     let apex_y = prim.a.x;
     let apex_r = prim.a.y;
@@ -249,28 +290,91 @@ fn cone_cavity(prim: Primitive, p: vec3<f32>) -> SolidHit {
     if (y > top_y) { return SolidHit(SDF_FREE, vec3<f32>(0.0, 1.0, 0.0), prim.friction); }
     if (apex_open && y < apex_y) { return SolidHit(SDF_FREE, vec3<f32>(0.0, -1.0, 0.0), prim.friction); }
 
-    let inner_apex = max(apex_r - thickness, hole_radius);
-    let inner_top = max(top_r - thickness, hole_radius);
-    let a2 = vec2<f32>(inner_apex, apex_y);
-    let b2 = vec2<f32>(inner_top, top_y);
-    let cp = sdf_closest_on_segment(vec2<f32>(r, y), a2, b2);
-    let d2d = length(vec2<f32>(r, y) - cp.p);
+    // Exact piecewise-linear inner wall matching `inner_r(y) = max(mix(apex_r, top_r, t) - thickness, hole_radius)`.
+    // Mirrors Wave 1 `src/utils/sdf.rs::cone_cavity` verbatim (kink split at t_kink + closed bottom disc).
+    let raw_apex = apex_r - thickness;
+    let raw_top = top_r - thickness;
+    let inner_apex = max(raw_apex, hole_radius);
+    let inner_top = max(raw_top, hole_radius);
+    let p2 = vec2<f32>(r, y);
 
     let height = top_y - apex_y;
     var t = 0.0;
     if (height > SDF_EPS) { t = (y - apex_y) / height; }
     let inner = max(mix(apex_r, top_r, t) - thickness, hole_radius);
     let inside = (y >= apex_y) && (r <= inner);
+
+    var seg_a: array<vec2<f32>, 3>;
+    var seg_b: array<vec2<f32>, 3>;
+    var n_segs = 0u;
+    let a2 = vec2<f32>(inner_apex, apex_y);
+    let b2 = vec2<f32>(inner_top, top_y);
+    if (!apex_open && inner_apex > SDF_EPS) {
+        seg_a[n_segs] = vec2<f32>(0.0, apex_y);
+        seg_b[n_segs] = a2;
+        n_segs = n_segs + 1u;
+    }
+    let has_kink = (raw_apex < hole_radius && raw_top > hole_radius)
+        || (raw_apex > hole_radius && raw_top < hole_radius);
+    if (has_kink && abs(raw_top - raw_apex) > SDF_EPS) {
+        let t_kink = clamp((hole_radius - raw_apex) / (raw_top - raw_apex), 0.0, 1.0);
+        let y_kink = apex_y + height * t_kink;
+        let k2 = vec2<f32>(hole_radius, y_kink);
+        let dk_a = k2 - a2;
+        if (dot(dk_a, dk_a) > SDF_EPS * SDF_EPS) {
+            seg_a[n_segs] = a2;
+            seg_b[n_segs] = k2;
+            n_segs = n_segs + 1u;
+        }
+        let dk_b = b2 - k2;
+        if (dot(dk_b, dk_b) > SDF_EPS * SDF_EPS) {
+            seg_a[n_segs] = k2;
+            seg_b[n_segs] = b2;
+            n_segs = n_segs + 1u;
+        }
+    } else {
+        seg_a[n_segs] = a2;
+        seg_b[n_segs] = b2;
+        n_segs = n_segs + 1u;
+    }
+
+    var best_cp = a2;
+    var best_d2 = 1.0e30;
+    var best_interior = false;
+    var best_nrm = vec2<f32>(0.0, 0.0);
+    var tie_nrm = vec2<f32>(0.0, 0.0);
+    var tie_count = 0u;
+    for (var s = 0u; s < n_segs; s = s + 1u) {
+        let sa = seg_a[s];
+        let sb = seg_b[s];
+        let cp = sdf_closest_on_segment(p2, sa, sb);
+        let dp = p2 - cp.p;
+        let d2 = dot(dp, dp);
+        let nrm = inward_segment_normal(sa, sb);
+        if (d2 + 1.0e-10 < best_d2) {
+            best_d2 = d2;
+            best_cp = cp.p;
+            best_interior = cp.interior;
+            best_nrm = nrm;
+            tie_nrm = nrm;
+            tie_count = 1u;
+        } else if (abs(d2 - best_d2) <= 1.0e-10) {
+            tie_nrm = tie_nrm + nrm;
+            tie_count = tie_count + 1u;
+        }
+    }
+    let d2d = sqrt(best_d2);
     var dist = -d2d;
     if (inside) { dist = d2d; }
 
-    let dir = vec2<f32>(r, y) - cp.p;
+    let dir = p2 - best_cp;
     var n2d = vec2<f32>(0.0, 0.0);
     if (length(dir) > SDF_EPS) {
         if (inside) { n2d = sdf_normalize2(dir); } else { n2d = sdf_normalize2(-dir); }
-    } else if (cp.interior) {
-        let ab = b2 - a2;
-        n2d = sdf_normalize2(vec2<f32>(-ab.y, ab.x)); // smooth-wall analytic normal (never zero here)
+    } else if (best_interior) {
+        n2d = best_nrm;
+    } else if (tie_count > 1u) {
+        n2d = sdf_normalize2(tie_nrm);
     }
     let grad = sdf_normalize3(vec3<f32>(n2d.x * rhat.x, n2d.y, n2d.x * rhat.y));
     return SolidHit(dist, grad, prim.friction);
@@ -287,6 +391,15 @@ fn cyl_cavity(prim: Primitive, p: vec3<f32>) -> SolidHit {
     if (y > rim_y) { return SolidHit(SDF_FREE, vec3<f32>(0.0, 1.0, 0.0), prim.friction); }
     let d_side = radius - r;
     let d_floor = y - floor_y;
+    if (d_side < 0.0 && d_floor < 0.0) {
+        let out_r = -d_side;
+        let out_y = -d_floor;
+        let dist = -sqrt(out_r * out_r + out_y * out_y);
+        var rhat = vec2<f32>(0.0, 0.0);
+        if (r >= SDF_EPS) { rhat = rel / r; }
+        let grad = sdf_normalize3(vec3<f32>(-out_r * rhat.x, out_y, -out_r * rhat.y));
+        return SolidHit(dist, grad, prim.friction);
+    }
     if (d_side <= d_floor) {
         var rhat = vec2<f32>(0.0, 0.0);
         if (r >= SDF_EPS) { rhat = rel / r; }
@@ -317,6 +430,13 @@ fn poly_cavity(prim: Primitive, p: vec3<f32>) -> SolidHit {
     }
     let d_side = apothem - maxproj;
     let d_floor = y - floor_y;
+    if (d_side < 0.0 && d_floor < 0.0) {
+        let out_s = -d_side;
+        let out_y = -d_floor;
+        let dist = -sqrt(out_s * out_s + out_y * out_y);
+        let grad = sdf_normalize3(vec3<f32>(-out_s * bestn.x, out_y, -out_s * bestn.y));
+        return SolidHit(dist, grad, prim.friction);
+    }
     if (d_side <= d_floor) {
         return SolidHit(d_side, sdf_normalize3(vec3<f32>(-bestn.x, 0.0, -bestn.y)), prim.friction);
     }

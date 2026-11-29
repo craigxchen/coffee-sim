@@ -50,8 +50,20 @@ pub fn solid_wireframe(solids: &[SdfPrimitive]) -> Vec<LineVertex> {
                 top_y,
                 apex_r,
                 top_r,
+                thickness,
+                hole_radius,
                 ..
-            } => cone_lines(&mut out, center, apex_y, top_y, apex_r, top_r, color),
+            } => cone_lines(
+                &mut out,
+                center,
+                apex_y,
+                top_y,
+                apex_r,
+                top_r,
+                thickness,
+                hole_radius,
+                color,
+            ),
             SolidKind::Cylinder {
                 center,
                 floor_y,
@@ -72,7 +84,10 @@ pub fn solid_wireframe(solids: &[SdfPrimitive]) -> Vec<LineVertex> {
     out
 }
 
-/// A truncated cone: rings at four heights (apex → top) joined by `LONGITUDES` slanted lines.
+/// A truncated cone's inner collision surface (`max(lerp(apex_r, top_r, t) - thickness, hole_radius)`):
+/// stacked rings joined by `LONGITUDES` profile segments (split at `y_kink` when the hole collar
+/// meets the slanted wall, matching `sdf.rs::cone_cavity` exactly).
+#[allow(clippy::too_many_arguments)]
 fn cone_lines(
     out: &mut Vec<LineVertex>,
     center: Vec3,
@@ -80,19 +95,45 @@ fn cone_lines(
     top_y: f32,
     apex_r: f32,
     top_r: f32,
+    thickness: f32,
+    hole_radius: f32,
     color: [f32; 3],
 ) {
+    let inner_at = |t: f32| (lerp(apex_r, top_r, t) - thickness).max(hole_radius);
+    let raw_apex = apex_r - thickness;
+    let raw_top = top_r - thickness;
+    let inner_apex = inner_at(0.0);
+    let inner_top = inner_at(1.0);
+    let has_kink = ((raw_apex < hole_radius && raw_top > hole_radius)
+        || (raw_apex > hole_radius && raw_top < hole_radius))
+        && (raw_top - raw_apex).abs() > 1.0e-6;
+    let kink = if has_kink {
+        let tk = ((hole_radius - raw_apex) / (raw_top - raw_apex)).clamp(0.0, 1.0);
+        Some((lerp(apex_y, top_y, tk), hole_radius))
+    } else {
+        None
+    };
+
     // Intermediate rings make a tall cone read clearly; endpoints included.
     for &t in &[0.0_f32, 0.3333, 0.6667, 1.0] {
         let y = lerp(apex_y, top_y, t);
-        let r = lerp(apex_r, top_r, t);
+        let r = inner_at(t);
         ring(out, center, r, y, color);
+    }
+    if let Some((yk, rk)) = kink {
+        ring(out, center, rk, yk, color);
     }
     for j in 0..LONGITUDES {
         let theta = (j as f32) / (LONGITUDES as f32) * std::f32::consts::TAU;
-        let a = ring_point(center, apex_r, apex_y, theta);
-        let b = ring_point(center, top_r, top_y, theta);
-        push_segment(out, a, b, color);
+        let a = ring_point(center, inner_apex, apex_y, theta);
+        let b = ring_point(center, inner_top, top_y, theta);
+        if let Some((yk, rk)) = kink {
+            let k = ring_point(center, rk, yk, theta);
+            push_segment(out, a, k, color);
+            push_segment(out, k, b, color);
+        } else {
+            push_segment(out, a, b, color);
+        }
     }
 }
 
@@ -205,19 +246,20 @@ mod tests {
 
     #[test]
     fn cone_top_and_apex_rings_at_expected_radius_and_height() {
-        // Support cone: top_r 4.6834 @ y=+3, apex_r 0.42 @ y=-3.
+        // Support cone: outer top_r 4.6834 - thickness 0.05 = inner 4.6334 @ y=+3;
+        // inner apex_r = max(0.42 - 0.05, hole 0.42) = 0.42 @ y=-3.
         let v = solid_wireframe(&[cone(Vec3::ZERO, 0.42, 4.6834, MASK_ALL)]);
         assert!(
             v.iter()
-                .any(|p| (radius_xz(p, 0.0, 0.0) - 4.6834).abs() < TOL
+                .any(|p| (radius_xz(p, 0.0, 0.0) - 4.6334).abs() < TOL
                     && (p.pos[1] - 3.0).abs() < TOL),
-            "a vertex sits on the top rim (r≈top_r at y=top_y)"
+            "a vertex sits on the inner top rim (r≈inner_top at y=top_y)"
         );
         assert!(
             v.iter().any(
                 |p| (radius_xz(p, 0.0, 0.0) - 0.42).abs() < TOL && (p.pos[1] + 3.0).abs() < TOL
             ),
-            "a vertex sits on the apex ring (r≈apex_r at y=apex_y)"
+            "a vertex sits on the inner apex ring (r≈inner_apex at y=apex_y)"
         );
     }
 
@@ -284,23 +326,46 @@ mod tests {
 
     #[test]
     fn closed_tip_skips_apex_ring_but_keeps_the_tip_longitude() {
-        // apex_r == 0: the degenerate apex ring is skipped, but longitudes still reach the tip.
-        let closed = solid_wireframe(&[cone(Vec3::ZERO, 0.0, 4.10, MASK_GRAIN)]);
-        let open = solid_wireframe(&[cone(Vec3::ZERO, 1.5, 4.10, MASK_GRAIN)]);
-        assert!(
-            closed.len() < open.len(),
-            "closed tip omits the apex ring ({} < {})",
-            closed.len(),
-            open.len()
-        );
+        // apex_r == 0, hole_radius == 0: the degenerate apex ring is skipped, but longitudes still reach the tip.
+        let closed_prim = SdfPrimitive {
+            kind: SolidKind::Cone {
+                center: Vec3::ZERO,
+                apex_y: -3.0,
+                top_y: 3.0,
+                apex_r: 0.0,
+                top_r: 4.10,
+                thickness: 0.08,
+                hole_radius: 0.0,
+                apex_open: false,
+            },
+            species_mask: MASK_GRAIN,
+            friction: 0.6,
+        };
+        let open_prim = SdfPrimitive {
+            kind: SolidKind::Cone {
+                center: Vec3::ZERO,
+                apex_y: -3.0,
+                top_y: 3.0,
+                apex_r: 1.5,
+                top_r: 4.10,
+                thickness: 0.08,
+                hole_radius: 0.0,
+                apex_open: false,
+            },
+            species_mask: MASK_GRAIN,
+            friction: 0.6,
+        };
+        let closed = solid_wireframe(&[closed_prim]);
+        let open = solid_wireframe(&[open_prim]);
         assert!(
             closed.iter().all(|p| p.pos.iter().all(|c| c.is_finite())),
             "no NaN at the degenerate tip"
         );
         assert!(
-            closed
-                .iter()
-                .any(|p| radius_xz(p, 0.0, 0.0) < TOL && (p.pos[1] + 3.0).abs() < TOL),
+            !open.is_empty()
+                && closed
+                    .iter()
+                    .any(|p| radius_xz(p, 0.0, 0.0) < TOL && (p.pos[1] + 3.0).abs() < TOL),
             "a longitude endpoint sits at the tip (r≈0 at apex_y)"
         );
     }

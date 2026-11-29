@@ -1,23 +1,20 @@
-//! Offscreen VISUAL of the V60 continuous pour: water is injected at the kettle over the brew,
-//! threads the (invisible) grain bed in the cone, drains through the apex, and pools in the cup.
-//! The renderer draws only particles — water (blue) + grains (brown, darkening as they wet) — so the
-//! invisible cone/cup geometry reads from the shapes the particles take. Writes PPM frames to
-//! /tmp/coffee-pour/ at several timepoints across the brew.
+//! Offscreen visual of the V60 continuous pour on Unified Two-Field MLS-MPM (`twofield`):
+//! writes PPM frames to `/tmp/coffee-pour/deep.ppm`.
 //!
-//! Run: `cargo run --release --example pour_render`  (env: `FLOW=` mL/s).
+//! Run: `cargo run --release --example pour_render`  (env: `FLOW=` mL/s, `SPACING=`).
 
 use coffee_sim::emission::pour::{PourCommand, PourPattern, PourScript};
 use coffee_sim::emission::{EmissionInput, PourEvent};
 use coffee_sim::engine::Scene;
 use coffee_sim::models::Materials;
 use coffee_sim::solvers::base::Solver;
-use coffee_sim::solvers::xpbd::XpbdSolver;
+use coffee_sim::solvers::twofield::TwofieldSolver;
 use coffee_sim::ui::{OrbitCamera, Renderer};
 use coffee_sim::utils::config::Config;
 use coffee_sim::utils::gpu::GpuContext;
 use glam::Vec3;
 
-const W: u32 = 768; // multiple of 64 so bytes_per_row (W·4) respects the 256-byte copy alignment
+const W: u32 = 768;
 const H: u32 = 768;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const ML_PER_SIM_UNIT3: f32 = 5.20;
@@ -46,43 +43,37 @@ fn main() {
     };
     std::fs::create_dir_all("/tmp/coffee-pour").unwrap();
 
-    // Resolution: SPACING scales particle size; count scales ~1/spacing³. The V60 length ratios
-    // (grain_diameter = 2·spacing, h = 2·spacing) are preserved so the physics is
-    // resolution-consistent; grain_mass is fixed (the grain/water density contrast is
-    // scale-invariant). Default 0.12 ≈ ~16k particles (realistic); 0.18 ≈ ~5k (faster); 0.1 ≈ ~50k.
-    let s = env_f32("SPACING", 0.12).max(0.06);
+    let s = env_f32("SPACING", 0.22).max(0.10);
+    let d_grain = 2.0 * s;
+    let defaults = Materials::default();
+    let v_dry = std::f32::consts::FRAC_PI_6 * d_grain.powi(3);
     let mats = Materials {
         particle_spacing: s,
         support_radius: 2.0 * s,
-        grain_diameter: 2.0 * s,
-        grain_mass: 10.0,
-        c_max: env_f32("CMAX", 0.3),
+        particle_mass: s.powi(3),
+        grain_diameter: d_grain,
+        grain_mass: defaults.rho_ratio * v_dry,
         fines_fraction: env_f32("FINES", 0.05),
-        ..Materials::default()
+        ..defaults
     };
     let cfg = Config {
         absorb_rate: 0.5,
         extract_rate: 1.0,
-        impact_scale: env_f32("IMPACT", 4.0),
         fines_rate: env_f32("FINES_RATE", 0.5),
-        // Nozzle radius 0.25 (default 0.5): each emitted layer is a disc of this radius, so 0.5 gave a
-        // 1.0-wide descending CURTAIN. 0.25 makes it a tight straight-down column ("funnel down").
-        nozzle_radius: 0.25,
-        // Velocity backstop 25 (default 50): the canonical wall contact-response in finalize is the
-        // real anti-eruption fix; this is the safety net — 25 is just above the deepest legitimate
-        // fall (kettle→cup ≈ 20) and below the ~28 domain-crossing speed, so it never clips real flow
-        // but caps any residual transient pressure burst before it can fling a stray across the box.
-        max_speed: 25.0,
-        xsph_viscosity_c: env_f32("VISC", 0.05),
-        s_corr_n: env_f32("SCN", 16.0),
+        solid_dynamics: true,
+        tf_absorb_rate: 0.15,
+        tf_bloom_delay: 1.0,
+        tf_wet_cohesion: 4.0,
+        tf_filter_floor: true,
+        nozzle_radius: 0.55,
+        max_speed: 12.0,
+        tf_flip_c_surface: 0.1,
+        tf_flip_density_gate: 0.5,
+        tf_flip_div_scale: 1.0,
+        tf_flip_water_splash_cap: 20.0,
         ..Config::default()
     };
-    // 5 mL/s — a realistic active pour. The bed only accepts water as fast as it percolates; at the
-    // old firehose 12 mL/s water backs up at the bed and the density solve EXPELS the excess upward
-    // (a position-correction velocity injection, worse at smaller dt), which looks like spray
-    // "bouncing off the walls". A sustainable rate lets it pool and drain instead.
     let flow = env_f32("FLOW", 5.0);
-    // Center pour: a fixed straight-down stream at the bed center (not a wandering spiral).
     let script = PourScript {
         commands: vec![PourCommand {
             t_start: 0.0,
@@ -93,36 +84,24 @@ fn main() {
     };
 
     let scene = Scene::v60_pour();
-    let mut solver = XpbdSolver::build(&scene, &mats, &cfg, &gpu);
+    let mut solver = TwofieldSolver::build(&scene, &mats, &cfg, &gpu);
 
-    // Renderer: grains sized to the contact diameter, tinted by saturation (dry → wet darkens).
     let grain_volume = std::f32::consts::FRAC_PI_6 * mats.grain_diameter.powi(3);
     let v_cap = mats.r_max * mats.rho_ratio * grain_volume;
     let mut renderer = Renderer::new(&gpu, FORMAT, (W, H), 0.5 * mats.particle_spacing);
     renderer.set_grain_radius_scale(mats.grain_diameter / mats.particle_spacing);
     renderer.set_moisture_scale(1.0 / v_cap);
+    renderer.set_solids(&scene.solids);
 
-    // Frame TIGHTLY on the dripper+cup region (not the whole domain) so the small bed, the incoming
-    // stream, and the cup pool fill the frame. Near-side, slightly-above view for the cross-section.
     let mut camera = OrbitCamera::framing(Vec3::new(-3.5, -8.5, -3.5), Vec3::new(3.5, 3.5, 3.5));
     camera.orbit(0.30, -0.18);
 
-    // Timepoints (frames): initial bed, bloom landing, pouring through, draining, cup filling.
-    let shots: [(u32, &str); 6] = [
-        (0, "0_bed"),
-        (90, "1_bloom"),
-        (240, "2_pourthrough"),
-        (450, "3_draining"),
-        (720, "4_cup"),
-        (1020, "5_late"),
-    ];
-    let _ = &shots;
     let dt = 1.0 / 60.0;
-    let last = env_f32("STEPS", 1020.0) as u32;
+    let last = env_f32("STEPS", 600.0) as u32;
     let mut max_bubble = 0.0f32;
     for step in 0..=last {
         let t = step as f32 * dt;
-        solver.step(dt, &pour_input(&script, t % 12.0, 2.0, 2.5)); // LOOP the pour (fill the cup deep)
+        solver.step(dt, &pour_input(&script, t % 12.0, 2.0, 2.5));
         if step % 60 == 0 {
             let vel = solver.read_velocities();
             let pos = solver.read_positions();
@@ -130,7 +109,7 @@ fn main() {
             let mut bub = 0u32;
             let mut bmax = 0.0f32;
             for ((v, q), &p) in vel.iter().zip(&pos).zip(&ph) {
-                if p != 0 {
+                if p != 0 || q[1] <= -1.0e8 {
                     continue;
                 }
                 if q[1] < -3.5 && v[1] > 3.0 {
@@ -161,7 +140,7 @@ fn main() {
 fn dump_frame(
     gpu: &GpuContext,
     renderer: &mut Renderer,
-    solver: &XpbdSolver,
+    solver: &TwofieldSolver,
     camera: &OrbitCamera,
     path: &str,
 ) {

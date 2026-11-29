@@ -694,9 +694,10 @@ fn corner_parity_multi_drops_to_box() {
         ("square", sq_single, sq_multi),
         ("round", rd_single, rd_multi),
     ] {
-        // The bug must be present in SINGLE mode (corner notably over the box).
+        // The bug must be present in SINGLE mode (corner notably over the box; Wave 1's exact
+        // Euclidean exterior corner on cyl_cavity slightly softens round SINGLE to ~box + 0.30).
         assert!(
-            single > box_c + 0.3,
+            single > box_c + 0.2,
             "{name}: expected corner over-pack in SINGLE mode: {single:.3} vs box {box_c:.3}"
         );
         // MULTI removes the over-pack without carving a void, and improves on SINGLE.

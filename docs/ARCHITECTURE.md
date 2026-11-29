@@ -24,9 +24,9 @@ Rationale: it is the only single-codebase path that reaches desktop, mobile, and
 
 ## 3. Cross-cutting decisions (settled; the things sub-module plans must respect)
 
-1. **Complete-solver modularity.** Each entry in `solvers/` is a *complete* coffee+water method (XPBD, MPM, SPH+MPM) that owns its **internal** coupling. There is **no generic cross-solver coupler** — coupling is method-intrinsic (XPBD couples via constraints, MPM via the shared grid, SPH+MPM via drag forces), so a generic coupler would be a leaky abstraction.
-2. **Shared physics models.** A `models/` library (permeability, extraction kinetics, cohesion, wetting, thermal) is imported by *every* solver, so cross-solver comparison is **fair**: same physics, different numerics. This is the shared layer that replaces the coupler.
-3. **One active solver per run.** The simulator drives a single selected solver. "Multiple solvers" means a **swappable library + comparison harness**, not multiple solvers running at once. This is **build-time modularity with a single shipped primary (XPBD)** — not runtime failover or redundant hedging.
+1. **Complete-solver modularity.** Each entry in `solvers/` is a *complete* coffee+water method (`twofield` primary, `mac`/`mac_gpu` staggered-grid correctness oracle) that owns its **internal** coupling. There is **no generic cross-solver coupler** — coupling is method-intrinsic (shared Eulerian grid / staggered MAC faces), so a generic coupler would be a leaky abstraction.
+2. **Shared physics models.** A `models/` library (permeability, Moroney double-porosity extraction kinetics, CO₂ bloom degassing & Corey relative permeability, cohesion, wetting, thermal, fines) is imported by *every* solver, so cross-solver comparison is **fair**: same physics, different numerics. This is the shared layer that replaces the coupler.
+3. **One active solver per run.** The simulator drives a single selected solver. **Unified Two-Field MLS-MPM (`twofield`)** is the primary browser WebGPU solver; **`mac` / `mac_gpu`** serve as the staggered-grid correctness oracle and strict-8-buffer fallback; `noop_a` / `noop_b` validate the harness.
 4. **Profiler as referee.** Method comparisons (e.g. XPBD vs MPM cost) are settled by measurement, not priors.
 5. **Profiling scope = local only, for now.** `wgpu` native + `timestamp-query` wrapped per pass, read in our own loop, plus a **dispatches-per-frame counter** (the variable that predicts the eventual browser gap). Instruments only for deep single-kernel work. Browser profiling is deferred until the sim is in good shape — local profiling is a sound proxy for kernel cost and method ranking, which is what this phase needs.
 6. **Fidelity bar.** Believable + causally faithful, outcomes in realistic ranges. Not a validated CFD/mass-transfer model.
@@ -55,11 +55,11 @@ coffee-sim/                         # repo root = workspace + package "coffee-si
     ├── solvers/                    # ★ modular library — each a COMPLETE coffee+water method
     │   ├── base.rs                 #   Solver trait (the seam) + SolverInfo/Paradigm/Stability
     │   ├── noop.rs                 #   harness validators (noop_a / noop_b)
-    │   ├── xpbd/                   #   ← PRIMARY (shipped)
-    │   ├── mpm/                    #   ← Tampubolon mixture (fidelity reference)
-    │   └── sph_mpm/                #   ← DFSPH water + MPM bed
+    │   ├── twofield/               #   ← PRIMARY (Unified Two-Field MLS-MPM, browser default)
+    │   ├── mac/                    #   ← staggered-grid CPU f64 correctness oracle
+    │   └── mac_gpu/                #   ← staggered-grid WebGPU oracle / strict-8-buffer fallback
     ├── models/                     # ★ SHARED physics + materials (imported by every solver; NOT a coupler)
-    │   └── permeability · extraction · cohesion · wetting · thermal · Materials
+    │   └── permeability · extraction (Moroney) · degassing (CO₂/Corey) · cohesion · wetting · thermal · fines · Materials
     ├── emission/                   # ★ particle emission (coffee + water), independently testable
     ├── ui/                         # rendering + UI + debug overlays (consumes canonical state only)
     ├── profiling/                  # timestamp wrapper + dispatches-per-frame counter (local; simple)
@@ -129,6 +129,8 @@ Each becomes its own doc under `docs/plans/`. Proposed order reflects critical p
 | `solver_mpm.md` | Tampubolon two-grid mixture as the **fidelity reference**: APIC transfer, Drucker-Prager sand, weakly-compressible/projected water, implicit two-grid drag. | the MPM-mixture analysis |
 | `2026-06-09-001-feat-unified-twofield-solver-plan.md` | **Two-field multiphase** (`solvers/twofield/`): two velocity fields per grid node (water + solid), APIC transfers, Poisson-free incompressibility (coarse-grid pressure seed + fine local Jacobi on one MAC-consistent operator family), Klar Drucker-Prager elastoplastic bed with compaction-cap tamping memory, semi-implicit Laibe–Price exponential Darcy drag, mixture projection, GIC-style conserved wetting/swelling, and constraint-bubble pour cavities. Built as a validation ladder L0→L3 (water → bed → percolation → full coupling); all four physics rungs pass (8 green test suites). **The R9 real-time gate HALTS:** the 200k V60 saturated-pour scene runs ~68–180 ms/frame vs the 33 ms target — it scales ~linearly (1.05× µs/Kpart 40k→200k) but the constant is ~2–5× over budget, dominated (~80%) by the single-workgroup constraint-bubble row solve (see `PERF_NOTES.md`). NO-FALLBACK: a failing-but-honest gate, not a tuned pass. | the failed-attempts review + PB-MPM/Klar/Laibe–Price/GIC methods |
 | `solver_sph_mpm.md` | DFSPH water + MPM bed; internal particle↔grid drag + buoyancy. | the SPH+MPM analysis |
+| `solver_mac_gpu.md` | Implemented `mac_gpu`: WebGPU compute backend for the MAC mixture model, asynchronous diagnostics, conservative exchange, per-pass baseline binding layouts, coarse V60 browser preset. | GPU execution and browser validation |
+| `solver_mac.md` | Implemented `mac` correctness reference: MAC face velocities, implicit mutual pressure/drag, granular contacts, conserved absorption/extraction, separate pore saturation and grain moisture. CPU f64 backend with canonical GPU render buffers; native + WASM, not the 200k real-time solver. | pressure-operator consistency and complete dynamic coupling |
 | `models.md` | **Shared physics** imported by all solvers: Kozeny-Carman permeability, two-pool extraction kinetics (Arrhenius, flux-driven), saturation→cohesion curve, wetting/absorption, thermal exchange. Owns the calibration tables that make cross-solver comparison fair. | extraction kinetics, cohesion curve, permeability |
 | `engine.md` | Scene/Simulator/State internals; registry; runtime solver-switch. | — |
 | `vis.md` | Render (screen-space fluid, concentration→color, cross-section), brew scorecard, interaction controls, debug overlays. | — |

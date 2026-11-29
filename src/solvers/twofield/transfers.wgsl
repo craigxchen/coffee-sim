@@ -35,18 +35,31 @@ const APPROACH_SCALE: f32 = 0.5;
 const DENSITY_W: f32 = 0.25;
 const AFFINE_DAMP_K: f32 = 0.75;
 const GRAD_M_EPS: f32 = 1.0e-6;
-// dens_c (bulk-calm term) must damp ONLY the settled pool (dense AND slow) — a dense but
-// fast-moving pour stream must NOT be bulk-damped or the free water re-mushes. Gate dens_c off
-// as cell speed rises past DENS_SLOW_HI (visual-oracle starting values; tune by eye).
-const DENS_SLOW_LO: f32 = 0.5;
-const DENS_SLOW_HI: f32 = 3.0;
+// dens_c (bulk-calm term) must damp ONLY a genuinely resting pool (dense AND nearly still) —
+// spreading waves and sloshing in the cup (|v| ~ 0.8–3.0) must stay crisp FLIP, not syrup.
+const DENS_SLOW_LO: f32 = 0.10;
+const DENS_SLOW_HI: f32 = 0.80;
+// Maximum per-frame PIC fraction when true-FLIP water mode (`c_surface < 1.0`) is enabled:
+// `v_flip` already carries pressure projection, Darcy drag, and wall BCs, so keeping bulk/merge
+// damping capped at 0.18/frame (82–98% FLIP) prevents cup water from turning into honey while
+// still calming settled-pool micro-churn.
+const FLIP_MAX_FRAME_PIC: f32 = 0.18;
 
-// Zero the fixed-point water-field lanes (mass + momentum), the solid-volume lane (U6), and
-// the per-cell particle counts for this frame's scatter (cells < nodes, so the node-sized
-// dispatch covers both).
+// Zero the fixed-point water-field lanes (mass + momentum), the solid-volume lane (U6),
+// per-cell particle counts, inactive-tile defaults for nm/react, and indirect tile_args.
 @compute @workgroup_size(256)
 fn grid_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = gid.x;
+    if (n == 0u) {
+        atomicStore(&tile_args[0], 0u);
+        atomicStore(&tile_args[1], 1u);
+        atomicStore(&tile_args[2], 1u);
+        atomicStore(&tile_args[3], 0u);
+        atomicStore(&tile_args[4], 0u);
+        atomicStore(&tile_args[5], 1u);
+        atomicStore(&tile_args[6], 1u);
+        atomicStore(&tile_args[7], 0u);
+    }
     if (n >= params.grid_dims.w) {
         return;
     }
@@ -63,6 +76,11 @@ fn grid_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
     // U9 moisture lanes (read only when absorption is on; cleared unconditionally).
     atomicStore(&grid_moist[n * 2u + 0u], 0);
     atomicStore(&grid_moist[n * 2u + 1u], 0);
+    // Active-tile defaults so inactive node tiles skipped by drag_fold/node_setup/project keep
+    // valid empty-node state (nm = 0 with phi_f = 1.0, react = (0, 0, 0, 1.0)).
+    nm[2u * n + 0u] = vec4<f32>(0.0);
+    nm[2u * n + 1u] = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    react[n] = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (n < num_fine_cells()) {
         atomicStore(&cell_cnt[n], 0u);
     }
@@ -78,6 +96,12 @@ fn p2g_water(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let h = params.grid_origin.w;
     let x = pos[p].xyz;
+    // Drained water particle (absorbed down to the roundoff floor): stop contributing to
+    // cell_cnt and grid mass/momentum so ghost particles cannot hold empty cells as fluid.
+    let f_w = pos[p].w;
+    if (f_w <= params.wet0.w) {
+        return;
+    }
     // Open base (U6 drained-flux mode): particles that left through the floor are ballistic
     // and must not scatter — the index clamp would otherwise fold them onto the pad nodes.
     if (params.coupling.w > 0.5 && x.y < params.box_min.y) {
@@ -99,7 +123,7 @@ fn p2g_water(@builtin(global_invocation_id) gid: vec3<u32>) {
     // scatters proportionally less mass/volume (models::wetting::water_eff_mass), so the bed
     // pore volume falls exactly as water is absorbed — the projection sees the real remaining
     // fluid. With absorption off f_w ≡ 1 and this is bit-identical to the U2 constant mass.
-    let m = params.particle_mass * clamp(pos[p].w, 0.0, 1.0);
+    let m = params.particle_mass * clamp(f_w, 0.0, 1.0);
 
     // Particle-presence census for the surface classification (see cell_cnt in common.wgsl).
     let ci = clamp(
@@ -164,7 +188,9 @@ fn grid_update(@builtin(global_invocation_id) gid: vec3<u32>) {
             f32(atomicLoad(&grid_fp[n * 4u + 3u]))
         ) * inv;
     }
-    grid_vel[n] = vec4<f32>(v, fp_decode(mc));
+    let decoded = vec4<f32>(v, fp_decode(mc));
+    grid_vel[n] = decoded;
+    grid_vel_old[n] = decoded;
 }
 
 // APIC gather: new particle velocity + new affine C from the grid field, then advection and the
@@ -179,6 +205,16 @@ fn g2p_water(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let h = params.grid_origin.w;
     var x = pos[p].xyz;
+    // Drained ghost particle: park below the domain (culled by renderer and pond counts) while
+    // keeping its tiny residual pos.w intact on the books for 1:1 volume conservation.
+    if (pos[p].w <= params.wet0.w) {
+        pos[p] = vec4<f32>(x.x, -1.0e9, x.z, pos[p].w);
+        vel[p] = vec4<f32>(0.0, 0.0, 0.0, vel[p].w);
+        cmat[3u * p + 0u] = vec4<f32>(0.0);
+        cmat[3u * p + 1u] = vec4<f32>(0.0);
+        cmat[3u * p + 2u] = vec4<f32>(0.0);
+        return;
+    }
 
     // Open base (U6 drained-flux mode): escaped particles fall ballistically — they no
     // longer scatter (p2g guard), so gathering from the empty grid would freeze them.
@@ -205,6 +241,7 @@ fn g2p_water(@builtin(global_invocation_id) gid: vec3<u32>) {
     var dw = bspline_dw(fx);
 
     var v = vec3<f32>(0.0);
+    var v_old_grid = vec3<f32>(0.0);
     var b0 = vec3<f32>(0.0); // rows of B = Σ w·v_i·dᵀ
     var b1 = vec3<f32>(0.0);
     var b2 = vec3<f32>(0.0);
@@ -216,10 +253,12 @@ fn g2p_water(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let wijk = w[i].x * w[j].y * w[k].z;
                 let node = base + vec3<i32>(i, j, k);
                 let d = (vec3<f32>(node) - xl) * h;
-                let gvel = grid_vel[node_index(node)];
+                let nidx = node_index(node);
+                let gvel = grid_vel[nidx];
                 let gv = gvel.xyz;
                 let gm = gvel.w; // decoded node mass
                 v = v + wijk * gv;
+                v_old_grid = v_old_grid + wijk * grid_vel_old[nidx].xyz;
                 b0 = b0 + (wijk * gv.x) * d;
                 b1 = b1 + (wijk * gv.y) * d;
                 b2 = b2 + (wijk * gv.z) * d;
@@ -241,46 +280,48 @@ fn g2p_water(@builtin(global_invocation_id) gid: vec3<u32>) {
     // crater gate now asserts the wet bed HOLDS its poured crater (wet-sand plasticity), so the
     // blend "freezing" the crater is the correct outcome, not a regression (see PIC_BLEND_DEFAULT /
     // twofield_full.rs). pic_blend = 1 ⇒ pure PIC (the APIC-vs-PIC discrimination gate).
-    let apic_keep = 1.0 - params.pic_blend;
+    // Scale APIC↔PIC blend by `60·dt` so multi-substep dynamic beds (`w_sub = 7`, `dt = 1/420`)
+    // preserve the exact same per-frame vorticity damping as 1 substep/frame (`dt = 1/60`).
+    let dt_frame = clamp(60.0 * params.dt, 0.0, 1.0);
+    let apic_keep = pow(max(1.0 - params.pic_blend, 0.0), dt_frame);
     var c0 = b0 * (dinv * apic_keep);
     var c1 = b1 * (dinv * apic_keep);
     var c2 = b2 * (dinv * apic_keep);
 
-    // U2 surface-weighted velocity-averaging dissipation (KTD1/KTD2). `v` so far is the full
-    // local grid average v_grid (today's value = pure-PIC velocity). We blend it toward the
-    // particle's RETAINED momentum v_own by a surface-weighted strength c: c→1 (full average =
-    // calm bulk) where the particle merges into a dense slow neighborhood, c→c_surface (small =
-    // momentum-preserving = splash) for separating/coherent-free surface water. The DISABLED
-    // default (flip.x = c_surface = 1.0) makes c≡1 ⇒ v=v_grid, factor=1 ⇒ C unchanged ⇒
-    // byte-identical pure-PIC.
+    // U2 surface-weighted FLIP↔PIC blend: `v` so far is the local grid average `v_grid`.
+    // When `c_surface < 1.0`, blend toward TRUE FLIP `v_flip = vel[p] + (v_grid − v_old_grid)`
+    // (which carries grid pressure projection, Darcy drag, and wall BCs, unlike ballistic
+    // `vel[p] + g·dt`). When `c_surface = 1.0` (default), `c_eff ≡ 1` ⇒ `v = v_grid` bit-identically.
     let c_surface = params.flip.x;     // small near-surface smoothing (1.0 ⇒ disabled = pure-PIC)
     let density_gate = params.flip.y;  // bulk density gate (rest-cell units)
     let div_scale = params.flip.z;     // merge-discriminator scale; ≤0 ⇒ whole discriminator off
     let v_grid = v;
-    let v_own = vel[p].xyz + params.gravity.xyz * params.dt;
+    let v_flip = vel[p].xyz + (v_grid - v_old_grid);
     // Local velocity divergence ∇·v = dinv·trace(B) (B alone is NOT the gradient until ×dinv).
-    // Post-projection so weak/noisy — an input, not a proof (the approach term is the robust one).
     let div = dinv * (b0.x + b1.y + b2.z);
     // Directional approach into density: a drip merging INTO the pool moves UP the mass gradient
-    // (approach>0 ⇒ dissipate); a crown moving toward air reads approach≈0 ⇒ preserve. Stable
-    // normalization (NOT normalize(grad_m+eps), which biases the direction).
+    // (approach>0 ⇒ dissipate); a crown moving toward air reads approach≈0 ⇒ preserve.
     let n = grad_m / max(length(grad_m), GRAD_M_EPS);
-    let approach = max(0.0, dot(v_own - v_grid, n));
-    // Merge discriminator — the WHOLE block gated on div_scale>0 (≤0 ⇒ merge=0 = the density-only
-    // R5 negative control, same shader). Compressive div<0 OR fast approach-into-density ⇒ merge.
+    let approach = max(0.0, dot(v_flip - v_grid, n));
+    // Merge discriminator — gated on div_scale>0 (≤0 ⇒ merge=0 = density-only negative control).
     var merge = 0.0;
     if (div_scale > 0.0) {
         merge = clamp(max(-div * div_scale, approach * APPROACH_SCALE), 0.0, 1.0);
     }
-    // Density term: calm the dense bulk even without merge-motion — but ONLY when the cell is
-    // also SLOW (the settled pool), never a dense fast pour stream (which must stay lively).
+    // Density term: calm the dense bulk only when genuinely resting (never sloshing cup water).
     let slow = 1.0 - smoothstep(DENS_SLOW_LO, DENS_SLOW_HI, length(v_grid));
     let dens_c = smoothstep(density_gate, density_gate + DENSITY_W, m_local / (8.0 * params.particle_mass)) * slow;
-    // Final smoothing strength, floored at c_surface (never below the preserve setpoint).
+    // Normalized discriminator in [c_surface, 1.0]. When FLIP mode is enabled (`c_surface < 1.0`),
+    // map into [c_surface, max(c_surface, FLIP_MAX_FRAME_PIC)] per frame and scale to `dt_frame`
+    // so multi-substep cup water stays crisp (~82–98% FLIP/frame) instead of 7× pure-PIC syrup.
     let c = clamp(max(max(c_surface, merge), dens_c), c_surface, 1.0);
-    // Apply: blend velocity toward the local average by c; damp the affine C proportional to the
-    // preserve amount (c=1 ⇒ ×1 = bulk unchanged; strong preserve ⇒ C shed by ~AFFINE_DAMP_K).
-    v = mix(v_own, v_grid, c);
+    var c_eff = 1.0;
+    if (c_surface < 1.0) {
+        let frac = (c - c_surface) / max(1.0 - c_surface, 1.0e-6);
+        let c_frame = mix(c_surface, max(c_surface, FLIP_MAX_FRAME_PIC), frac);
+        c_eff = 1.0 - pow(max(1.0 - c_frame, 0.0), dt_frame);
+    }
+    v = mix(v_flip, v_grid, c_eff);
     let affine_keep = 1.0 - AFFINE_DAMP_K * (1.0 - c);
     c0 = c0 * affine_keep;
     c1 = c1 * affine_keep;

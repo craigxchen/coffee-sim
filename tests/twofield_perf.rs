@@ -25,7 +25,7 @@
 use coffee_sim::engine::scene::{Scene, SeedRegion, Species};
 use coffee_sim::models::Materials;
 use coffee_sim::solvers::base::Solver;
-use coffee_sim::solvers::twofield::{dispatches_per_frame_for, TwofieldSolver};
+use coffee_sim::solvers::twofield::{dispatches_per_frame_dynamic, TwofieldSolver};
 use coffee_sim::utils::config::Config;
 use coffee_sim::utils::gpu::GpuContext;
 use coffee_sim::EmissionInput;
@@ -181,11 +181,13 @@ fn measure(gpu: &GpuContext, edge: f32) -> Measured {
         solver.sample_diagnostics();
         let prof = solver.profile();
         dispatches = prof.dispatches_per_frame;
-        let sub = prof.total_micros();
-        if sub > 0.0 {
-            samples.push(sub * substeps as f32);
+        // With decoupled solid subcycling and 512-query capacity, `prof.total_micros()` captures
+        // EVERY pass in the full frame directly (water/pressure/surface once + all solid substeps).
+        let frame_us = prof.total_micros();
+        if frame_us > 0.0 {
+            samples.push(frame_us);
             for (label, us) in &prof.passes {
-                *agg.entry(label.clone()).or_insert(0.0) += us * substeps as f32;
+                *agg.entry(label.clone()).or_insert(0.0) += us;
             }
         }
     }
@@ -331,11 +333,7 @@ fn dispatch_budget_within_recorded_formula() {
     }
     let substeps = solver.substeps_for_dt(DT);
     let (_, _, dims) = solver.grid_spec();
-    // Water-present dynamic budget per the U5 doc: substeps × (dispatches_per_frame + the U5
-    // plasticity increment of 2: solid_update + g2p_solid each substep; p2g_solid_dyn replaces
-    // p2g_solid 1:1). The frame budget is scene-derived through the U4 flood stack. U9 absorption
-    // is OFF on this scene (tf_absorb_rate default 0).
-    let expected = substeps * (dispatches_per_frame_for(dims) + 2);
+    let expected = dispatches_per_frame_dynamic(dims, substeps);
     println!(
         "twofield U8 dispatch budget: substeps {substeps}, dispatches/frame {} (expected {expected})",
         solver.profile().dispatches_per_frame
@@ -343,7 +341,7 @@ fn dispatch_budget_within_recorded_formula() {
     assert_eq!(
         solver.profile().dispatches_per_frame,
         expected,
-        "dynamic deformable-bed dispatch count drifted from substeps × (dispatches_per_frame + 2)"
+        "dynamic deformable-bed dispatch count drifted from dispatches_per_frame_dynamic(dims, substeps)"
     );
 }
 

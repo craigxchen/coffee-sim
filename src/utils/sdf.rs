@@ -317,14 +317,15 @@ fn cone_cavity(
         return (FREE, Vec3::NEG_Y); // outlet → water falls through below the apex
     }
 
-    // ONE radius contract: outer radii − thickness (clamped to the hole) define the cavity surface,
-    // used for both the distance segment and the inside test (so sample==0 and the wall coincide).
-    let inner_apex = (apex_r - thickness).max(hole_radius);
-    let inner_top = (top_r - thickness).max(hole_radius);
-    let a = Vec2::new(inner_apex, apex_y);
-    let b = Vec2::new(inner_top, top_y);
-    let (cp, on_interior) = closest_on_segment(Vec2::new(r, y), a, b);
-    let d2d = (Vec2::new(r, y) - cp).length();
+    // Exact piecewise-linear inner wall matching `inner_r(y) = max(lerp(apex_r, top_r, t) - thickness, hole_radius)`.
+    // When `apex_r - thickness < hole_radius < top_r - thickness` (both V60 cones!), the surface
+    // has a kink at `t_kink` where the clamped collar meets the slanted wall: two exact segments
+    // guarantee the distance zero-set and `inside` test coincide everywhere (zero sign-flip dead zone).
+    let raw_apex = apex_r - thickness;
+    let raw_top = top_r - thickness;
+    let inner_apex = raw_apex.max(hole_radius);
+    let inner_top = raw_top.max(hole_radius);
+    let p2 = Vec2::new(r, y);
 
     let height = top_y - apex_y;
     let t = if height > EPS {
@@ -334,16 +335,71 @@ fn cone_cavity(
     };
     let inner = (lerp(apex_r, top_r, t) - thickness).max(hole_radius);
     let inside = y >= apex_y && r <= inner; // below the apex ⇒ outside (closed tip forbidden)
+
+    // Collect the exact boundary segments (up to 3: optional closed bottom disc + 1 or 2 wall segs).
+    let mut segs: [(Vec2, Vec2); 3] = [(Vec2::ZERO, Vec2::ZERO); 3];
+    let mut n_segs = 0usize;
+    let a = Vec2::new(inner_apex, apex_y);
+    let b = Vec2::new(inner_top, top_y);
+    if !apex_open && inner_apex > EPS {
+        // Closed flat bottom disc at y = apex_y: inward normal is +Y (from (0, apex_y) → (inner_apex, apex_y)).
+        segs[n_segs] = (Vec2::new(0.0, apex_y), a);
+        n_segs += 1;
+    }
+    let has_kink = (raw_apex < hole_radius && raw_top > hole_radius)
+        || (raw_apex > hole_radius && raw_top < hole_radius);
+    if has_kink && (raw_top - raw_apex).abs() > EPS {
+        let t_kink = ((hole_radius - raw_apex) / (raw_top - raw_apex)).clamp(0.0, 1.0);
+        let y_kink = apex_y + height * t_kink;
+        let k = Vec2::new(hole_radius, y_kink);
+        if (k - a).length_squared() > EPS * EPS {
+            segs[n_segs] = (a, k);
+            n_segs += 1;
+        }
+        if (b - k).length_squared() > EPS * EPS {
+            segs[n_segs] = (k, b);
+            n_segs += 1;
+        }
+    } else {
+        segs[n_segs] = (a, b);
+        n_segs += 1;
+    }
+
+    let mut best_cp = a;
+    let mut best_d2 = f32::INFINITY;
+    let mut best_interior = false;
+    let mut best_nrm = Vec2::ZERO;
+    let mut tie_nrm = Vec2::ZERO;
+    let mut tie_count = 0u32;
+    for &(sa, sb) in &segs[..n_segs] {
+        let (cp, on_interior) = closest_on_segment(p2, sa, sb);
+        let d2 = (p2 - cp).length_squared();
+        let nrm = inward_segment_normal(sa, sb);
+        if d2 + 1.0e-10 < best_d2 {
+            best_d2 = d2;
+            best_cp = cp;
+            best_interior = on_interior;
+            best_nrm = nrm;
+            tie_nrm = nrm;
+            tie_count = 1;
+        } else if (d2 - best_d2).abs() <= 1.0e-10 {
+            tie_nrm += nrm;
+            tie_count += 1;
+        }
+    }
+    let d2d = best_d2.sqrt();
     let signed = if inside { d2d } else { -d2d };
 
-    // Gradient always points into the cavity. dir = p − closest is zero exactly on the wall/tip;
-    // on the smooth wall the analytic segment normal recovers it (a zero gradient there would
-    // silently defeat the push-out), and only the non-differentiable tip/rim corner stays zero.
-    let dir = Vec2::new(r, y) - cp;
+    // Gradient always points into the cavity. dir = p − closest is zero exactly on the wall/kink;
+    // on a smooth wall segment use its analytic normal; on an interior kink vertex shared by two
+    // segments use the normalized sum of their inward normals; only an isolated tip/rim corner stays 0.
+    let dir = p2 - best_cp;
     let n2d = if dir.length() > EPS {
         safe_normalize2(if inside { dir } else { -dir })
-    } else if on_interior {
-        inward_segment_normal(a, b)
+    } else if best_interior {
+        best_nrm
+    } else if tie_count > 1 {
+        safe_normalize2(tie_nrm)
     } else {
         Vec2::ZERO
     };
@@ -360,6 +416,15 @@ fn cyl_cavity(center: Vec3, floor_y: f32, rim_y: f32, radius: f32, p: Vec3) -> (
     }
     let d_side = radius - r; // + inside the side wall
     let d_floor = y - floor_y; // + above the floor
+    if d_side < 0.0 && d_floor < 0.0 {
+        // Exterior bottom corner: exact Euclidean distance and smooth inward-upward normal.
+        let out_r = -d_side;
+        let out_y = -d_floor;
+        let dist = -(out_r * out_r + out_y * out_y).sqrt();
+        let rhat = if r < EPS { Vec2::ZERO } else { rel / r };
+        let grad = safe_normalize3(Vec3::new(-out_r * rhat.x, out_y, -out_r * rhat.y));
+        return (dist, grad);
+    }
     if d_side <= d_floor {
         // side wall nearest: increasing interior distance points toward the axis (−r̂)
         let rhat = if r < EPS { Vec2::ZERO } else { rel / r };
@@ -400,6 +465,13 @@ fn poly_cavity(
     }
     let d_side = apothem - maxproj; // + inside the nearest face
     let d_floor = y - floor_y;
+    if d_side < 0.0 && d_floor < 0.0 {
+        let out_s = -d_side;
+        let out_y = -d_floor;
+        let dist = -(out_s * out_s + out_y * out_y).sqrt();
+        let grad = safe_normalize3(Vec3::new(-out_s * bestn.x, out_y, -out_s * bestn.y));
+        return (dist, grad);
+    }
     if d_side <= d_floor {
         let grad = safe_normalize3(Vec3::new(-bestn.x, 0.0, -bestn.y));
         (d_side, grad)
@@ -751,5 +823,85 @@ mod tests {
             "floor normal retained at high-sided corner: {f:?}"
         );
         assert!((f[0] - Vec3::Y).length() < TOL, "floor pushed first");
+    }
+
+    #[test]
+    fn v60_cones_with_thickness_have_no_dead_zone_gradient_flip() {
+        let solids = crate::utils::geometry::v60_dripper();
+        let eps = 1.0e-3;
+        for (idx, solid) in solids.iter().enumerate().take(2) {
+            let SolidKind::Cone {
+                apex_y,
+                top_y,
+                apex_r,
+                top_r,
+                thickness,
+                hole_radius,
+                ..
+            } = solid.kind
+            else {
+                panic!("expected cone at solid {idx}");
+            };
+            assert!(thickness > 0.0, "test requires nonzero thickness");
+            for step in 1..20 {
+                let t = step as f32 / 20.0;
+                let y = apex_y + (top_y - apex_y) * t;
+                let inner = (lerp(apex_r, top_r, t) - thickness).max(hole_radius);
+                // Exact surface zero-set check.
+                let s0 = solid.sample(Vec3::new(inner, y, 0.0));
+                assert!(
+                    s0.abs() < 1.0e-4,
+                    "cone {idx} y={y}: surface sample {s0} != 0 at r={inner}"
+                );
+                // Probe both sides, including the former dead zone r in (inner, inner + thickness).
+                for &dr in &[-0.02_f32, 0.01, 0.025, 0.06, 0.15] {
+                    let r = (inner + dr).max(0.01);
+                    let p = Vec3::new(r, y, 0.0);
+                    let (s, g) = solid.cavity(p);
+                    if dr < 0.0 {
+                        assert!(
+                            s > 0.0,
+                            "cone {idx} y={y} dr={dr}: expected inside, got {s}"
+                        );
+                    } else {
+                        assert!(
+                            s < 0.0,
+                            "cone {idx} y={y} dr={dr}: expected outside, got {s}"
+                        );
+                    }
+                    assert!(
+                        g.is_finite() && (g.length() - 1.0).abs() < 1.0e-3,
+                        "cone {idx} y={y} dr={dr}: non-unit grad {g:?}"
+                    );
+                    assert!(
+                        g.x < 0.0,
+                        "cone {idx} y={y} dr={dr}: grad must point inward (-x), got {g:?}"
+                    );
+                    let s_next = solid.sample(p + g * eps);
+                    assert!(
+                        s_next > s,
+                        "cone {idx} y={y} dr={dr}: moving along grad did not climb SDF ({s} -> {s_next})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cup_exterior_bottom_corner_is_true_euclidean_sdf() {
+        let c = cup(); // floor -8, rim -3.5, radius 3
+        let p = Vec3::new(3.6, -8.8, 0.0); // out_r = 0.6, out_y = 0.8 -> dist = -1.0
+        let (s, g) = c.cavity(p);
+        assert!((s + 1.0).abs() < TOL, "euclidean corner dist {s} != -1.0");
+        assert!(
+            (g.x + 0.6).abs() < TOL && (g.y - 0.8).abs() < TOL && g.z.abs() < TOL,
+            "grad {g:?}"
+        );
+        let eps = 1.0e-3;
+        let climb = (c.sample(p + g * eps) - s) / eps;
+        assert!(
+            (climb - 1.0).abs() < 1.0e-2,
+            "directional deriv {climb} != 1"
+        );
     }
 }

@@ -179,10 +179,10 @@ const SDF_NORMAL_MIN: f32 = 1.0e-3;  // degenerate orthogonalized-normal guard
 const WALL_BAND: f32 = 1.0;
 // Flood-fill OUTSIDE seed band in cell sizes (surface.wgsl flood_init): an air cell within
 // FLOOD_WALL_BAND·h of an SDF wall is seeded OPEN. Wider than WALL_BAND so the seed reaches the
-// CENTER of a ~1-cell-wide SDF channel (the V60 cone apex hole, radius 0.42 ≈ 1.3 cells) and
-// keeps it conductive — connecting the cup/cone air to the open top. Purely a pocket-detection
-// aid (no operator/BC effect), so it carries no operator-consistency constraint.
-const FLOOD_WALL_BAND: f32 = 2.0;
+// CENTER of a ~1-cell-wide SDF channel (the V60 cone apex hole, radius 0.42 ≈ 1.3 cells) and vents
+// sub-resolution ~2-cell air gaps under a settling water pool near curved/cup walls. Purely a
+// pocket-detection aid (no operator/BC effect), so it carries no operator-consistency constraint.
+const FLOOD_WALL_BAND: f32 = 2.5;
 
 // SDF wall BC mode (params.dbg.y, plan 2026-06-17-002):
 //   ≤ 0.5  → WALL_BC_SINGLE (default): the single most-penetrated normal (solid_union) banded over
@@ -270,23 +270,118 @@ fn hat_w(fi: i32, ci: i32, r: i32) -> f32 {
     return max(0.0, 1.0 - abs(x - xc) / f32(r));
 }
 
+// --- 16×4×4 active-tile helpers (coalesced SIMD indirect dispatch for fine-grid passes) --------
+// Tile grid is ceil(dims / (16, 4, 4)). Each 16×4×4 tile maps 1:1 to a @workgroup_size(256)
+// workgroup with 16 consecutive X elements per half-warp for coalesced global memory access.
+// active_tiles layout: [0..num_cell_tiles) = active cell tiles,
+//                      [num_cell_tiles..num_cell_tiles + num_node_tiles) = active node tiles.
+fn cell_tile_dims() -> vec3<u32> {
+    let nc = fine_cells();
+    return vec3<u32>((nc.x + 15u) / 16u, (nc.y + 3u) / 4u, (nc.z + 3u) / 4u);
+}
+fn node_tile_dims() -> vec3<u32> {
+    let nd = params.grid_dims.xyz;
+    return vec3<u32>((nd.x + 15u) / 16u, (nd.y + 3u) / 4u, (nd.z + 3u) / 4u);
+}
+fn node_tile_offset() -> u32 {
+    let ct = cell_tile_dims();
+    return ct.x * ct.y * ct.z;
+}
+fn active_cell_coords(wg_x: u32, lid_x: u32) -> vec3<u32> {
+    let ct = cell_tile_dims();
+    let t = active_tiles[wg_x];
+    let tc = vec3<u32>(t % ct.x, (t / ct.x) % ct.y, t / (ct.x * ct.y));
+    let loc = vec3<u32>(lid_x & 15u, (lid_x >> 4u) & 3u, lid_x >> 6u);
+    return vec3<u32>(tc.x * 16u + loc.x, tc.y * 4u + loc.y, tc.z * 4u + loc.z);
+}
+fn active_node_coords(wg_x: u32, lid_x: u32) -> vec3<u32> {
+    let nt = node_tile_dims();
+    let t = active_tiles[node_tile_offset() + wg_x];
+    let tc = vec3<u32>(t % nt.x, (t / nt.x) % nt.y, t / (nt.x * nt.y));
+    let loc = vec3<u32>(lid_x & 15u, (lid_x >> 4u) & 3u, lid_x >> 6u);
+    return vec3<u32>(tc.x * 16u + loc.x, tc.y * 4u + loc.y, tc.z * 4u + loc.z);
+}
+
+var<workgroup> tile_any: atomic<u32>;
+
+// 16×4×4 active-node-tile census: marks tiles carrying any water mass or solid volume.
+// Dispatched over num_node_tiles workgroups (@workgroup_size(256)); 100% uniform barrier flow.
+// Storage buffers: 4 (grid_vel, grid_sfp, tile_args, active_tiles).
+@compute @workgroup_size(256)
+fn node_tile_census(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    if (lid.x == 0u) {
+        atomicStore(&tile_any, 0u);
+    }
+    workgroupBarrier();
+    let nt = node_tile_dims();
+    let t = wg.x;
+    let tc = vec3<u32>(t % nt.x, (t / nt.x) % nt.y, t / (nt.x * nt.y));
+    let loc = vec3<u32>(lid.x & 15u, (lid.x >> 4u) & 3u, lid.x >> 6u);
+    let c = vec3<u32>(tc.x * 16u + loc.x, tc.y * 4u + loc.y, tc.z * 4u + loc.z);
+    if (all(c < params.grid_dims.xyz)) {
+        let n = node_index(vec3<i32>(c));
+        if (grid_vel[n].w > params.extra.z || atomicLoad(&grid_sfp[n]) > 0) {
+            atomicStore(&tile_any, 1u);
+        }
+    }
+    workgroupBarrier();
+    if (lid.x == 0u && atomicLoad(&tile_any) != 0u) {
+        let slot = atomicAdd(&tile_args[4], 1u);
+        active_tiles[node_tile_offset() + slot] = t;
+    }
+}
+
+// 16×4×4 active-cell-tile census: marks tiles containing any fluid or pocket constraint row.
+// Dispatched over num_cell_tiles workgroups (@workgroup_size(256)); 100% uniform barrier flow.
+// Storage buffers: 3 (cell_meta, tile_args, active_tiles).
+@compute @workgroup_size(256)
+fn cell_tile_census(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    if (lid.x == 0u) {
+        atomicStore(&tile_any, 0u);
+    }
+    workgroupBarrier();
+    let ct = cell_tile_dims();
+    let t = wg.x;
+    let tc = vec3<u32>(t % ct.x, (t / ct.x) % ct.y, t / (ct.x * ct.y));
+    let loc = vec3<u32>(lid.x & 15u, (lid.x >> 4u) & 3u, lid.x >> 6u);
+    let cc = vec3<u32>(tc.x * 16u + loc.x, tc.y * 4u + loc.y, tc.z * 4u + loc.z);
+    if (all(cc < fine_cells())) {
+        let ci = cell_index(vec3<i32>(cc));
+        if (cell_meta[ci].y > 0.0) {
+            atomicStore(&tile_any, 1u);
+        }
+    }
+    workgroupBarrier();
+    if (lid.x == 0u && atomicLoad(&tile_any) != 0u) {
+        let slot = atomicAdd(&tile_args[0], 1u);
+        active_tiles[slot] = t;
+    }
+}
+
 // =================================== node_setup ================================================
 // Build M̃⁻¹ per fine node from this frame's node mass (grid_vel.w) and the wall geometry.
-// U6: the matrix carries the intrinsic-density inverse 1/(ρ_n/φ_f) and the ς integrator
-// weight from the drag fold (header: MIXTURE FAMILY); b.w carries φ_f for the divergence
-// weighting and the cell census (written for EVERY node, massy or not).
+// Dispatched over active 16×4×4 node tiles via indirect args (`active_tiles`, @workgroup_size(256)).
 @compute @workgroup_size(256)
-fn node_setup(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let n = gid.x;
-    if (n >= params.grid_dims.w) {
+fn node_setup(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let c = active_node_coords(wg.x, lid.x);
+    if (any(c >= params.grid_dims.xyz)) {
         return;
     }
+    let n = node_index(vec3<i32>(c));
     var a = vec4<f32>(0.0);
     var b = vec4<f32>(0.0);
     let mass = grid_vel[n].w;
     let h = params.grid_origin.w;
     let sig = react[n].w;
-    let c = node_coords(n);
     let xp = params.grid_origin.xyz + vec3<f32>(f32(c.x), f32(c.y), f32(c.z)) * h;
     // φ_f from the solid field, wall-truncation-normalized (node_phi_f in coupling.wgsl —
     // skips the vis loop entirely at zero-solid nodes: exact passthrough φ_f = 1.0).
@@ -314,8 +409,31 @@ fn node_setup(@builtin(global_invocation_id) gid: vec3<u32>) {
         // 4×-truncated kick, their columns kept ~half of gravity every frame, and the tank
         // pumped itself into sloshing (observed). Surface nodes are NOT rescaled: air slots
         // are geometrically visible, so vis = 8 and the stable under-kick floor remains.
-        let vis = node_vis(xp);
-        let invr = 1.0 / max(rho, params.extra.y * max(vis, 1.0) / 8.0);
+        let vis = node_vis(xp, PHASE_WATER);
+        let rho_eff = max(rho, params.extra.y * max(vis, 1.0) / 8.0);
+        let invr_water = 1.0 / rho_eff;
+        var invr = invr_water;
+        var sig_scale = sig;
+        if (params.splas0.x > 0.5 && phi_f < 1.0) {
+            let m_s = grid_svel[n].w;
+            if (m_s > params.extra.z) {
+                let sv = solid_volume_at(n);
+                let phi_s = 1.0 - phi_f;
+                let m_tot = mass + m_s;
+                let w_f = mass / m_tot;
+                let w_s = m_s / m_tot;
+                let inv_rho_s = sv / m_s;
+                let inv_rho_cm = (mass * invr_water + sv) / m_tot;
+                let delta = invr_water - inv_rho_s;
+                let mob_f = inv_rho_cm + w_s * sig * delta;
+                let mob_s = inv_rho_cm - w_f * sig * delta;
+                let mob_mix = phi_f * mob_f + phi_s * mob_s;
+                // Jacobi/residual/bubble multiply M̃⁻¹ by phi_f, so storing (mob_mix/phi_f)·P
+                // gives exact operator consistency A = D · (mob_mix · P) · G.
+                invr = mob_mix / max(phi_f, 1.0e-4);
+                sig_scale = 1.0;
+            }
+        }
 
         // Box faces: mutually orthogonal axis constraints (exact projector). The open base
         // leaves the y-min face free (the outflow Dirichlet lives in the masked pad cells).
@@ -328,16 +446,6 @@ fn node_setup(@builtin(global_invocation_id) gid: vec3<u32>) {
         b = vec4<f32>(0.0, d.z, 1.0, 0.0);
 
         // SDF wall: subtract the dyad of the (box-orthogonalized) unit normal — symmetric PSD.
-        // The constraint must engage on the FLUID node layer adjacent to the wall, not only on
-        // nodes strictly inside the wall material (hit.dist < 0): an SDF surface (e.g. the cup
-        // floor at y = -8) almost never coincides with a node, so the node that actually carries
-        // the supporting fluid column sits up to one cell OUTSIDE the wall (hit.dist ∈ [0, h)).
-        // With the old `< 0` test that node was left y-FREE, gravity drove the column into the
-        // floor unchecked, and it pancaked to 10–20× rest (the V60-cup collapse the box-face
-        // floor never showed, because there nodes land exactly on the face). The band is the
-        // cell size h — the standard staircase reach of a collocated no-penetration BC. The
-        // SAME band is mirrored in drag_fold's velocity BC so the pre-projection field D sees and
-        // M̃⁻¹ constrains the SAME axes (operator consistency A = D·M̃⁻¹·G).
         if (params.num_solids > 0u) {
             if (!wall_bc_multi()) {
                 // SINGLE-NORMAL (default): the most-penetrated normal, box-orthogonalized, banded.
@@ -356,10 +464,6 @@ fn node_setup(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 }
             } else {
-                // MULTI-NORMAL: rebuild M̃⁻¹ = invr·(I − Q·Qᵀ) over the active box axes + ALL in-band
-                // wall faces (orthonormal basis). Reduces to the single/box paths in their limits;
-                // PSD for any normals (even a non-orthogonal poly edge). drag_fold mirrors the SAME
-                // basis (lockstep). box_mask matches the box-face axes zeroed in `d` above.
                 var box_mask = 0u;
                 if (d.x == 0.0) { box_mask = box_mask | 1u; }
                 if (d.y == 0.0) { box_mask = box_mask | 2u; }
@@ -377,12 +481,14 @@ fn node_setup(@builtin(global_invocation_id) gid: vec3<u32>) {
                 b = vec4<f32>(invr * pyz, invr * pzz, 1.0, 0.0);
             }
         }
-        // ς fold (header: MIXTURE FAMILY): the projection's effective step at a drag node is
-        // Δt_eff = ς·Δt, carried INSIDE the matrix so A and `project` stay one family. ×1.0
-        // exact at drag-free nodes.
-        a = a * sig;
-        b.x = b.x * sig;
-        b.y = b.y * sig;
+        // ς fold (header: MIXTURE FAMILY): in frozen mode, effective step is ς·Δt; in coupled
+        // dynamic mode, θ is already folded into mob_mix (sig_scale = 1.0).
+        a = a * sig_scale;
+        b.x = b.x * sig_scale;
+        b.y = b.y * sig_scale;
+        // Carry wall-truncated visibility `max(vis, 1.0)` in b.z (always >= 1.0 >= 0.5 when
+        // massy, 0.0 when empty) so `project` reuses it without binding `solids` (keeps <= 8).
+        b.z = max(vis, 1.0);
     }
     nm[2u * n + 0u] = a;
     nm[2u * n + 1u] = vec4<f32>(b.x, b.y, b.z, phi_f);
@@ -418,7 +524,14 @@ fn cell_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let gv = grid_vel[nflat];
                 let phin = nm[2u * nflat + 1u].w; // φ_f (node_setup runs first)
                 let s = corner_sign(vec3<i32>(ox, oy, oz));
-                div = div + dot(s, phin * gv.xyz) / (4.0 * h);
+                var v_mix = phin * gv.xyz;
+                if (params.splas0.x > 0.5 && phin < 1.0) {
+                    let snode = grid_svel[nflat];
+                    if (snode.w > params.extra.z) {
+                        v_mix = v_mix + (1.0 - phin) * snode.xyz;
+                    }
+                }
+                div = div + dot(s, v_mix) / (4.0 * h);
                 // Corner census for classification: only corners that COULD see fluid count —
                 // nodes at/behind the box faces or inside an SDF solid are geometrically
                 // truncated (a wall, not a surface) and must not deactivate wall-hugging
@@ -511,7 +624,11 @@ fn cell_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (params.dbg.w > 0.5) {
         s_target = params.dbg.x * max(e_over - DENSITY_TARGET_DEADBAND, 0.0) / (kfac * params.dt);
     } else {
-        s_target = params.dbg.x * max(e_over, 0.0) / (DENSITY_RELAX_FRAMES * params.dt);
+        // Physically dt-invariant density-relief rate (τ = DENSITY_RELAX_FRAMES / 60 s = 0.5 s):
+        // bit-identical to 1/(30·dt) at dt = 1/60, stays consistent under dt-refinement (refine=8),
+        // and avoids 49× spikes under substepping.
+        let relax_rate = 60.0 / DENSITY_RELAX_FRAMES;
+        s_target = params.dbg.x * max(e_over, 0.0) * relax_rate;
     }
     cell_meta[c] = vec4<f32>(select(0.0, f * (s_target - div) / params.dt, f > 0.0), f, rho, cat);
 }
@@ -639,19 +756,23 @@ fn coarse_cell_setup(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // =================================== residual ==================================================
-// r = rhs − A·p into cell_meta.z (the field the coarse stage restricts). Same composition
-// loops as jacobi_fine, no update — the restricted field and the smoother share one operator.
+// r = rhs − A·p into cell_meta.z (the field the coarse stage restricts). Dispatched over active
+// 4×4×4 cell tiles via indirect workgroups (`active_tiles`, @workgroup_size(64)).
 @compute @workgroup_size(256)
-fn residual(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let c = gid.x;
-    if (c >= num_fine_cells()) {
+fn residual(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let cu = active_cell_coords(wg.x, lid.x);
+    if (any(cu >= fine_cells())) {
         return;
     }
+    let cc = vec3<i32>(cu);
+    let c = cell_index(cc);
     var cm = cell_meta[c];
     var r = 0.0;
     if (cm.y > 0.0) {
         let h = params.grid_origin.w;
-        let cc = vec3<i32>(cell_coords(c));
         var acc = 0.0;
         for (var oz = 0; oz < 2; oz = oz + 1) {
             for (var oy = 0; oy < 2; oy = oy + 1) {
@@ -691,15 +812,19 @@ fn residual(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // =================================== Jacobi sweeps =============================================
-// One damped Jacobi sweep on the FINE grid. A p is evaluated as the literal composition
-// D(M̃⁻¹(G p)): for each corner node, gather (G p) from its 8 adjacent active cells, apply
-// M̃⁻¹, and accumulate the divergence sign — never a pre-derived stencil.
+// One damped Jacobi sweep on the FINE grid over active 4×4×4 cell tiles (`active_tiles`,
+// @workgroup_size(64)). Empty air tiles outside the V60 cone & cup do ZERO GPU work.
 @compute @workgroup_size(256)
-fn jacobi_fine(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let c = gid.x;
-    if (c >= num_fine_cells()) {
+fn jacobi_fine(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let cu = active_cell_coords(wg.x, lid.x);
+    if (any(cu >= fine_cells())) {
         return;
     }
+    let cc = vec3<i32>(cu);
+    let c = cell_index(cc);
     let cm = cell_meta[c];
     // U4 pocket pin: the pocket slot is a Dirichlet copy of the bubble multiplier λ_b — the
     // row is relaxed as ONE aggregate by bubble_fine (surface.wgsl), never per cell, so the
@@ -713,7 +838,6 @@ fn jacobi_fine(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let h = params.grid_origin.w;
-    let cc = vec3<i32>(cell_coords(c));
     var acc = 0.0;  // (D M̃⁻¹ G p)_c (row fraction applied after the loops)
     var diag = 0.0; // A_cc / f_c²
     for (var oz = 0; oz < 2; oz = oz + 1) {
@@ -826,14 +950,18 @@ fn jacobi_coarse(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // =================================== prolong_add ===============================================
 // P: masked trilinear prolongation of the coarse CORRECTION, added to the current pressure
-// (reads binding 11, writes binding 12 — parity-flips like a sweep). Transpose pair of the
-// restriction by shared hat_w.
+// over active 4×4×4 cell tiles (`active_tiles`, @workgroup_size(64)).
 @compute @workgroup_size(256)
-fn prolong_add(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let c = gid.x;
-    if (c >= num_fine_cells()) {
+fn prolong_add(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let cu = active_cell_coords(wg.x, lid.x);
+    if (any(cu >= fine_cells())) {
         return;
     }
+    let cc = vec3<i32>(cu);
+    let c = cell_index(cc);
     if (cell_meta[c].y <= 0.0) {
         pf_dst[c] = 0.0;
         return;
@@ -845,7 +973,6 @@ fn prolong_add(@builtin(global_invocation_id) gid: vec3<u32>) {
         pf_dst[c] = pf_src[c] + bubble[1];
         return;
     }
-    let cc = vec3<i32>(cell_coords(c));
     let r = i32(params.coarse_dims.w);
     var base: vec3<i32>;
     base.x = i32(floor((f32(cc.x) + 0.5 - f32(r) * 0.5) / f32(r)));
@@ -872,27 +999,25 @@ fn prolong_add(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // =================================== project ===================================================
-// v ← v − dt·M̃⁻¹·(G p), the SAME G and M̃⁻¹ the solve used (binding 11 holds the final-parity
-// pressure; the U6 ς integrator weight is inside M̃⁻¹, so this IS Δv = −(Δt_eff/ρ_w)∇p — φ
-// never scales the correction, per KTD-4). Constrained wall components receive nothing by
-// construction of M̃⁻¹. U6 ledger: at solid-carrying nodes the pressure impulse the frozen
-// skeleton absorbs is accumulated into `react` — the direct −φ_s·∇p force on the solid
-// volume plus the (1−ς) share of the water-column pressure force that the drag fold
-// transmits to the skeleton within the step (see coupling.wgsl's header; at hydrostatic
-// equilibrium the ledger nets exactly the displaced-volume weight).
+// v ← v − dt·M̃⁻¹·(G p) over active 4×4×4 node tiles (`active_tiles`, @workgroup_size(64)).
+// Reuses `vis = max(m.b.z, 1.0)` computed by node_setup so `solids` is not needed (8 storage bufs).
 @compute @workgroup_size(256)
-fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let n = gid.x;
-    if (n >= params.grid_dims.w) {
+fn project(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let nu = active_node_coords(wg.x, lid.x);
+    if (any(nu >= params.grid_dims.xyz)) {
         return;
     }
+    let node = vec3<i32>(nu);
+    let n = node_index(node);
     let m = Minv(nm[2u * n + 0u], nm[2u * n + 1u]);
     let sv = solid_volume_at(n);
     if (m.b.z < 0.5 && sv <= 0.0) {
         return; // massless drag-free node — nothing to move, nothing to record
     }
     let h = params.grid_origin.w;
-    let node = vec3<i32>(node_coords(n));
     var gp = vec3<f32>(0.0);
     for (var qz = 0; qz < 2; qz = qz + 1) {
         for (var qy = 0; qy < 2; qy = qy + 1) {
@@ -911,51 +1036,58 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    let dv = minv_apply(m, gp) * params.dt; // ς·Δt·M̃⁻¹·∇p (ς folded into the matrix)
-    if (sv > 0.0) {
-        let sig = react[n].w;
-        var via = vec3<f32>(0.0);
-        if (m.b.z >= 0.5 && sig > 1.0e-6) {
-            // (1−ς)/ς · m_w·|dv|: the pressure share routed through the drag fold.
-            via = grid_vel[n].w * dv * ((1.0 - sig) / sig);
+    let dv = minv_apply(m, gp) * params.dt;
+    if (params.splas0.x > 0.5 && sv > 0.0 && grid_svel[n].w > params.extra.z) {
+        let mass = grid_vel[n].w;
+        let m_s = grid_svel[n].w;
+        let phi_f = m.b.w;
+        let phi_s = 1.0 - phi_f;
+        let theta = react[n].w;
+        let rho = mass / (h * h * h) / max(phi_f, 1.0e-4);
+        let vis = max(m.b.z, 1.0);
+        let rho_eff = max(rho, params.extra.y * vis / 8.0);
+        let invr_water = 1.0 / rho_eff;
+        let m_tot = mass + m_s;
+        let w_f = mass / m_tot;
+        let w_s = m_s / m_tot;
+        let inv_rho_s = sv / m_s;
+        let inv_rho_cm = (mass * invr_water + sv) / m_tot;
+        let delta = invr_water - inv_rho_s;
+        let mob_f = inv_rho_cm + w_s * theta * delta;
+        let mob_s = inv_rho_cm - w_f * theta * delta;
+        let mob_mix = max(phi_f * mob_f + phi_s * mob_s, 1.0e-9);
+        // dv = (mob_mix / phi_f)·(P·∇p)·dt ⇒ (P·∇p)·dt = dv·(phi_f / mob_mix)
+        let pgp_dt = dv * (phi_f / mob_mix);
+        let dv_f = mob_f * pgp_dt;
+        let dv_s = mob_s * pgp_dt;
+        if (m.b.z >= 0.5) {
+            grid_vel[n] = vec4<f32>(grid_vel[n].xyz - dv_f, mass);
+            grid_svel[n] = vec4<f32>(grid_svel[n].xyz - dv_s, m_s);
+            // Total fluid-to-solid impulse = drag/capillary (from drag_fold) − m_s·dv_s.
+            react[n] = vec4<f32>(react[n].xyz - m_s * dv_s, theta);
         }
-        let direct = -sv * params.dt * gp; // −V_s·Δt·∇p: pressure on the solid volume
-        react[n] = vec4<f32>(react[n].xyz + direct - via, sig);
-        // U7 (KTD-4): release the solid field — submerged grains feel buoyancy through the
-        // momentum equation. The pore pressure IS the projection pressure, so the solid
-        // velocity correction is Δv_s = −(Δt/ρ_s)·∇p (the SAME ∇p the water sees; φ_s is in
-        // the operator/mass, NOT the velocity correction, exactly as for water). ρ_s = solid
-        // node mass / h³ (grid_svel.w, set by solid_update). Wall-constrained axes are zeroed
-        // by reusing the water node's d-axis flags (massless box-face/SDF projector in nm.a),
-        // so buoyancy never drives a grain through a wall — and frozen mode (solid_dynamics
-        // off) skips this entirely (grid_svel is dormant), keeping U6 bitwise.
-        if (params.splas0.x > 0.5) {
-            let sm = grid_svel[n].w;
-            if (sm > params.extra.z) {
-                let h3 = h * h * h;
-                let rho_s = sm / h3;
-                var dvs = gp * (params.dt / max(rho_s, 0.1));
-                // Reuse the water projector's free-axis mask (nm.a.x/.w/.b.y are the box-face
-                // /SDF-constrained inverse-mass diagonal — 0 on a constrained axis): a zero
-                // there means the node cannot move on that axis, for either phase.
-                if (m.a.x == 0.0) { dvs.x = 0.0; }
-                if (m.a.w == 0.0) { dvs.y = 0.0; }
-                if (m.b.y == 0.0) { dvs.z = 0.0; }
-                grid_svel[n] = vec4<f32>(grid_svel[n].xyz - dvs, sm);
+    } else {
+        if (sv > 0.0) {
+            let sig = react[n].w;
+            var via = vec3<f32>(0.0);
+            if (m.b.z >= 0.5 && sig > 1.0e-6) {
+                // (1−ς)/ς · m_w·dv: the pressure share routed through the drag fold.
+                via = grid_vel[n].w * dv * ((1.0 - sig) / sig);
             }
+            let direct = -sv * params.dt * gp; // −V_s·Δt·∇p: pressure on the solid volume
+            react[n] = vec4<f32>(react[n].xyz + direct - via, sig);
         }
-    }
-    if (m.b.z >= 0.5) {
-        grid_vel[n] = vec4<f32>(grid_vel[n].xyz - dv, grid_vel[n].w);
+        if (m.b.z >= 0.5) {
+            grid_vel[n] = vec4<f32>(grid_vel[n].xyz - dv, grid_vel[n].w);
+        }
     }
 }
 
 // =================================== test-only debug taps ======================================
 // Never dispatched in step(); they expose the EXACT D and G kernels to the operator gates
 // (adjointness + MMS on GPU readbacks). dbg_div writes the masked MIXTURE divergence D(Φv)
-// of grid_vel into cell_meta.z (φ_f from the nm lane — exactly 1 in free water, so the U3
-// gates are unchanged); dbg_grad writes the raw masked gradient of pf (binding 11) into
-// grid_vel.
+// of grid_vel (+ (1-φ_f)·grid_svel in dynamic mode) into cell_meta.z; dbg_grad writes the raw
+// masked gradient of pf (binding 11) into grid_vel.
 @compute @workgroup_size(256)
 fn dbg_div(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = gid.x;
@@ -974,7 +1106,11 @@ fn dbg_div(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let nflat = node_index(cc + vec3<i32>(ox, oy, oz));
                     let gv = grid_vel[nflat];
                     let phin = nm[2u * nflat + 1u].w;
-                    div = div + dot(s, phin * gv.xyz) / (4.0 * h);
+                    var v_mix = phin * gv.xyz;
+                    if (params.splas0.x > 0.5 && phin < 1.0) {
+                        v_mix = v_mix + (1.0 - phin) * grid_svel[nflat].xyz;
+                    }
+                    div = div + dot(s, v_mix) / (4.0 * h);
                 }
             }
         }

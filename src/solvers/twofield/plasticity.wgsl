@@ -212,13 +212,9 @@ fn return_map(eps_trial: vec3<f32>, p_c: f32, y_coh: f32) -> RmOut {
     return RmOut(eps - (dg / max(dn, 1.0e-12)) * dev, p_c_new, d_comp);
 }
 
-// U7 wet cohesion (Bishop saturation weighting, KTD-4/KTD-5): the saturation-dependent
-// capillary cohesion fed into the DP yield apex. y_c(s) = dry + χ·c_max·bump(s), with the
-// Bishop factor χ = s (degree of saturation: a fully-saturated grain carries the full
-// capillary bump, a dry one none — the same χ that weights the effective stress σ' = σ + χ·p·I)
-// and bump(s) the models::cohesion::for_saturation piecewise tent (peaks at s_peak = extra.w,
-// scaled to c_max = splas2.w). c_max = 0 (default) ⇒ y_c = dry exactly. Mirrors
-// models::cohesion::for_saturation, then weighted by χ.
+// U7 wet cohesion (KTD-4/KTD-5): saturation-dependent capillary cohesion fed into the DP
+// yield apex. `models::cohesion::for_saturation` already carries the full saturation tent
+// (0 at s=0 and s=1, peaking at c_max at s=s_peak) — no redundant extra `* s` factor.
 fn cohesion_for_saturation(s_arg: f32) -> f32 {
     let dry = params.splas1.w;
     let c_max = params.splas2.w;
@@ -233,7 +229,12 @@ fn cohesion_for_saturation(s_arg: f32) -> f32 {
     } else {
         bump = c_max * (1.0 - s) / (1.0 - s_peak);
     }
-    return dry + s * bump; // Bishop χ = s
+    return dry + bump;
+}
+
+// Solid substep dt (params.box_min.w when set for decoupled subcycling, else params.dt).
+fn solid_dt() -> f32 {
+    return select(params.dt, params.box_min.w, params.box_min.w > 0.0);
 }
 
 // Over-packing solids pressure (module header; mirrors plasticity.rs::solids_pressure).
@@ -248,12 +249,106 @@ fn solids_pressure(phi_s: f32) -> f32 {
     return ksp * (x - onset) * (x - onset) / (phi_max - x);
 }
 
-// φ_s at a node (the same wall-truncation-normalized field the U6 family reads).
+// φ_s at a node using PHASE_SOLID SDF visibility (not PHASE_WATER).
 fn phi_s_at(n: u32) -> f32 {
     let c = node_coords(n);
     let xp = params.grid_origin.xyz
         + vec3<f32>(f32(c.x), f32(c.y), f32(c.z)) * params.grid_origin.w;
-    return 1.0 - node_phi_f(n, xp);
+    return 1.0 - node_phi_f_for_phase(n, xp, PHASE_SOLID);
+}
+
+// Clear ONLY the solid grid fields (grid_sfp + grid_sm) for decoupled solid substeps 1..N_s−1
+// without disturbing the water grid or the frame interphase reaction ledger `react`.
+@compute @workgroup_size(256)
+fn solid_grid_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = gid.x;
+    if (n >= params.grid_dims.w) {
+        return;
+    }
+    atomicStore(&grid_sfp[n], 0);
+    atomicStore(&grid_sm[n * 4u + 0u], 0);
+    atomicStore(&grid_sm[n * 4u + 1u], 0);
+    atomicStore(&grid_sm[n * 4u + 2u], 0);
+    atomicStore(&grid_sm[n * 4u + 3u], 0);
+}
+
+// Shared helper: apply solid-phase Coulomb wall BCs + global velocity cap.
+fn apply_solid_wall_bcs(n: u32, v_in: vec3<f32>, mass: f32) -> vec3<f32> {
+    var v = v_in;
+    let h = params.grid_origin.w;
+    let c = node_coords(n);
+    let xp = params.grid_origin.xyz + vec3<f32>(f32(c.x), f32(c.y), f32(c.z)) * h;
+    let eps = 1.0e-4;
+    if (any(xp < params.box_min.xyz - vec3<f32>(eps))
+        || any(xp > params.box_max.xyz + vec3<f32>(eps))) {
+        return vec3<f32>(0.0);
+    }
+    let mu_b = params.splas2.x;
+    if (xp.x <= params.box_min.x + eps) { v = coulomb(v, vec3<f32>(1.0, 0.0, 0.0), mu_b); }
+    if (xp.x >= params.box_max.x - eps) { v = coulomb(v, vec3<f32>(-1.0, 0.0, 0.0), mu_b); }
+    if (xp.y <= params.box_min.y + eps) { v = coulomb(v, vec3<f32>(0.0, 1.0, 0.0), mu_b); }
+    if (xp.y >= params.box_max.y - eps) { v = coulomb(v, vec3<f32>(0.0, -1.0, 0.0), mu_b); }
+    if (xp.z <= params.box_min.z + eps) { v = coulomb(v, vec3<f32>(0.0, 0.0, 1.0), mu_b); }
+    if (xp.z >= params.box_max.z - eps) { v = coulomb(v, vec3<f32>(0.0, 0.0, -1.0), mu_b); }
+    if (params.num_solids > 0u) {
+        let hit = solid_union(xp, PHASE_SOLID);
+        if (hit.dist < 0.0) {
+            v = coulomb(v, hit.grad, hit.friction);
+        }
+    }
+    let sp = length(v);
+    if (sp > params.max_speed) {
+        v = v * (params.max_speed / sp);
+    }
+    let _m = mass;
+    return v;
+}
+
+// Solid substep 0 after drag_fold + project: when solid_per_water > 1 (frac = solid_dt / dt < 0.99),
+// solid_update_coupled predicted v_s_star_w = v_s0 + (v_s_1 - v_s0) / frac and saved v_s0 in
+// grid_chem[n].xyz; after drag_fold + project, grid_svel[n].xyz = v_s_star_w + react / m_s.
+// Mixing back with frac yields mix(v_s0, grid_svel, frac) = v_s_1 + frac * react / m_s, so
+// substep 0 and substeps 1..N_s-1 each receive exact 1/N_s of the water step's impulse (sum = 1.0).
+// Storage buffers: 4 (solids, react, grid_svel, grid_chem).
+@compute @workgroup_size(256)
+fn solid_apply_react_first(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = gid.x;
+    if (n >= params.grid_dims.w) {
+        return;
+    }
+    let snode = grid_svel[n];
+    let mass = snode.w;
+    if (mass <= params.extra.z) {
+        return;
+    }
+    let frac = clamp(solid_dt() / max(params.dt, 1.0e-9), 0.0, 1.0);
+    var v = snode.xyz;
+    if (frac < 0.99) {
+        let v_s0 = grid_chem[n].xyz;
+        v = mix(v_s0, v, frac);
+    }
+    grid_svel[n] = vec4<f32>(apply_solid_wall_bcs(n, v, mass), mass);
+}
+
+// Solid substeps 1..N_s-1: apply 1/N_s = (solid_dt / params.dt) of the water step's interphase
+// impulse `react[n].xyz` to `grid_svel[n]` and enforce solid-phase Coulomb wall BCs.
+@compute @workgroup_size(256)
+fn solid_apply_react(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = gid.x;
+    if (n >= params.grid_dims.w) {
+        return;
+    }
+    let snode = grid_svel[n];
+    let mass = snode.w;
+    if (mass <= params.extra.z) {
+        return;
+    }
+    let frac = clamp(solid_dt() / max(params.dt, 1.0e-9), 0.0, 1.0);
+    var v = snode.xyz;
+    if (frac < 0.99) {
+        v = v + (react[n].xyz * frac) / mass;
+    }
+    grid_svel[n] = vec4<f32>(apply_solid_wall_bcs(n, v, mass), mass);
 }
 
 // Coulomb-friction wall response, SEPARATING-ALLOWED (the Klar-standard granular wall BC):
@@ -272,33 +367,6 @@ fn coulomb(v: vec3<f32>, nrm: vec3<f32>, mu_b: f32) -> vec3<f32> {
         out = out * max(0.0, 1.0 - mu_b * abs(vn) / vt);
     }
     return out;
-}
-
-// =================================== seam_inject ================================================
-// Seam-blend reaction hook (docs/plans/2026-07-09-002 U3): add the water solver's accumulated
-// bed-BC reaction impulses into the solid grid momentum. PLACEMENT IS LOAD-BEARING (review
-// r1.3): grid_clear zeroes grid_sm EVERY substep, so this pass must dispatch inside the
-// DRY-dynamic branch, after grid_clear + p2g_solid_dyn and before solid_update — landing it
-// anywhere else silently injects nothing. The ledger is divided across the frame's substeps
-// (seam_uni.x carries the scale conversion AND the 1/substeps), so the frame total is exactly
-// one ledger. Momentum lands only on nodes carrying solid mass this substep — a massless node
-// would drop it in solid_update's decode; the R2 third-law gate measures any residual loss.
-@compute @workgroup_size(256)
-fn seam_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let n = gid.x;
-    if (n >= params.grid_dims.w) {
-        return;
-    }
-    let mc = atomicLoad(&grid_sm[n * 4u + 0u]);
-    if (mc <= 0) {
-        return;
-    }
-    for (var l = 0u; l < 3u; l = l + 1u) {
-        let imp = atomicLoad(&seam_reaction_in[n * 4u + l]);
-        if (imp != 0) {
-            atomicAdd(&grid_sm[n * 4u + 1u + l], i32(round(f32(imp) * seam_uni.x)));
-        }
-    }
 }
 
 // =================================== p2g_solid_dyn =============================================
@@ -323,28 +391,32 @@ fn p2g_solid_dyn(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t0 = vec3<f32>(sa.x, sa.y, sa.z); // (τxx, τxy, τxz)
     let t1 = vec3<f32>(sa.y, sa.w, sb.x); // (τxy, τyy, τyz)
     let t2 = vec3<f32>(sa.z, sb.x, sb.y); // (τxz, τyz, τzz)
-    let m_s = params.splas1.z;
+    let v_abs = max(pos[p].w, 0.0);
+    // Effective grain mass = dry mass + absorbed water mass (ρ_w·V_abs); models::wetting::grain_eff_mass.
+    let m_s = params.splas1.z + params.extra.x * v_abs;
     let d = params.coupling.x;
     let v0 = d * d * d; // V_p⁰: one grain = one lattice cell of bulk bed
-    // MLS-MPM fused force factor: contribution (m·C − Δt·V⁰·(4/h²)·τ)·d, scattered as a
+    let dt_s = solid_dt();
+    // MLS-MPM fused force factor: contribution (m·C − Δt_s·V⁰·(4/h²)·τ)·d, scattered as a
     // velocity (divide by m) so the max_speed clamp keeps the FP headroom contract.
-    let k = params.dt * v0 * 4.0 / (h * h) / m_s;
+    let k = dt_s * v0 * 4.0 / (h * h) / m_s;
 
     let xl = (x - params.grid_origin.xyz) / h;
     var base = vec3<i32>(floor(xl - vec3<f32>(0.5)));
     base = clamp(base, vec3<i32>(0), vec3<i32>(params.grid_dims.xyz) - vec3<i32>(3));
     let fx = xl - vec3<f32>(base);
     var w = bspline_w(fx);
-    let vg = params.coupling.z;
+    // Swollen effective external volume: V_dry + swelling_fraction * V_abs (matches p2g_solid).
+    let vg = params.coupling.z + params.box_max.w * v_abs;
+    let scatter_pure = dt_s < params.dt - 1.0e-6;
     for (var kk = 0; kk < 3; kk = kk + 1) {
         for (var j = 0; j < 3; j = j + 1) {
             for (var i2 = 0; i2 < 3; i2 = i2 + 1) {
                 let wijk = w[i2].x * w[j].y * w[kk].z;
                 let node = base + vec3<i32>(i2, j, kk);
                 let dd = (vec3<f32>(node) - xl) * h;
-                var vaff = v
-                    + vec3<f32>(dot(c0, dd), dot(c1, dd), dot(c2, dd))
-                    - k * vec3<f32>(dot(t0, dd), dot(t1, dd), dot(t2, dd));
+                var vpure = v + vec3<f32>(dot(c0, dd), dot(c1, dd), dot(c2, dd));
+                var vaff = vpure - k * vec3<f32>(dot(t0, dd), dot(t1, dd), dot(t2, dd));
                 let sp = length(vaff);
                 if (sp > params.max_speed) {
                     vaff = vaff * (params.max_speed / sp);
@@ -356,41 +428,37 @@ fn p2g_solid_dyn(@builtin(global_invocation_id) gid: vec3<u32>) {
                 atomicAdd(&grid_sm[mi + 1u], fp_encode(m_s * wijk * vaff.x));
                 atomicAdd(&grid_sm[mi + 2u], fp_encode(m_s * wijk * vaff.y));
                 atomicAdd(&grid_sm[mi + 3u], fp_encode(m_s * wijk * vaff.z));
+                if (scatter_pure) {
+                    let sp0 = length(vpure);
+                    if (sp0 > params.max_speed) {
+                        vpure = vpure * (params.max_speed / sp0);
+                    }
+                    atomicAdd(&grid_chem_fp[mi + 1u], fp_encode(m_s * wijk * vpure.x));
+                    atomicAdd(&grid_chem_fp[mi + 2u], fp_encode(m_s * wijk * vpure.y));
+                    atomicAdd(&grid_chem_fp[mi + 3u], fp_encode(m_s * wijk * vpure.z));
+                }
             }
         }
     }
 }
 
-// =================================== solid_update ==============================================
-// Decode the solid field, integrate gravity, apply the over-packing solids-pressure guard
-// (contact partition — header), then the grid-node boundary conditions with Coulomb friction.
-@compute @workgroup_size(256)
-fn solid_update(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let n = gid.x;
-    if (n >= params.grid_dims.w) {
-        return;
-    }
-    let mc = atomicLoad(&grid_sm[n * 4u + 0u]);
-    let mass = fp_decode(mc);
-    if (mass <= params.extra.z) {
-        grid_svel[n] = vec4<f32>(vec3<f32>(0.0), mass);
-        return;
-    }
+// Shared body for solid_update & solid_update_coupled: decode grid_sm, integrate gravity +
+// over-packing solids pressure at dt_s, and apply Coulomb wall BCs + max_speed cap.
+fn solid_update_body(n: u32, mc: i32, mass: f32) -> vec3<f32> {
     let inv = 1.0 / f32(mc);
     var v = vec3<f32>(
         f32(atomicLoad(&grid_sm[n * 4u + 1u])),
         f32(atomicLoad(&grid_sm[n * 4u + 2u])),
         f32(atomicLoad(&grid_sm[n * 4u + 3u]))
     ) * inv;
-    v = v + params.gravity.xyz * params.dt;
+    let dt_s = solid_dt();
+    v = v + params.gravity.xyz * dt_s;
 
     let h = params.grid_origin.w;
     let c = node_coords(n);
     let xp = params.grid_origin.xyz + vec3<f32>(f32(c.x), f32(c.y), f32(c.z)) * h;
 
-    // Over-packing guard: a = −∇P_sp/ρ_s, central differences over the 6 neighbors, kick
-    // clamped. Cheap pre-check on the raw scattered volume (actual φ_s ≤ 8·raw under the
-    // vis normalization) skips the vis loops away from any packed region.
+    // Over-packing guard: a = −∇P_sp/ρ_s, central differences over the 6 neighbors, kick clamped.
     let onset = params.splas2.z;
     var raw_max = fp_decode(atomicLoad(&grid_sfp[n])) / (h * h * h);
     let nd = vec3<i32>(params.grid_dims.xyz);
@@ -415,7 +483,7 @@ fn solid_update(@builtin(global_invocation_id) gid: vec3<u32>) {
             grad[a] = (pp - pm) / (2.0 * h);
         }
         let rho = max(mass / (h * h * h), 0.1);
-        var kick = -(params.dt / rho) * grad;
+        var kick = -(dt_s / rho) * grad;
         let kl = length(kick);
         if (kl > SP_KICK_MAX) {
             kick = kick * (SP_KICK_MAX / kl);
@@ -423,13 +491,10 @@ fn solid_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         v = v + kick;
     }
 
-    // Grid-node BC (solid phase): walls + box faces with Coulomb friction (μ_b from
-    // Materials::floor_mu), SDF solids with their own friction coefficient.
     let eps = 1.0e-4;
     if (any(xp < params.box_min.xyz - vec3<f32>(eps))
         || any(xp > params.box_max.xyz + vec3<f32>(eps))) {
-        grid_svel[n] = vec4<f32>(vec3<f32>(0.0), mass);
-        return;
+        return vec3<f32>(0.0);
     }
     let mu_b = params.splas2.x;
     if (xp.x <= params.box_min.x + eps) { v = coulomb(v, vec3<f32>(1.0, 0.0, 0.0), mu_b); }
@@ -448,7 +513,59 @@ fn solid_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (sp > params.max_speed) {
         v = v * (params.max_speed / sp);
     }
+    return v;
+}
+
+// =================================== solid_update ==============================================
+// Decode the solid field at dt_s (used in dry mode, s_per_w == 1, and solid substeps 1..N_s-1).
+// Storage buffers: 4 (solids, grid_sfp, grid_sm, grid_svel).
+@compute @workgroup_size(256)
+fn solid_update(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = gid.x;
+    if (n >= params.grid_dims.w) {
+        return;
+    }
+    let mc = atomicLoad(&grid_sm[n * 4u + 0u]);
+    let mass = fp_decode(mc);
+    if (mass <= params.extra.z) {
+        grid_svel[n] = vec4<f32>(vec3<f32>(0.0), mass);
+        return;
+    }
+    let v = solid_update_body(n, mc, mass);
     grid_svel[n] = vec4<f32>(v, mass);
+}
+
+// =================================== solid_update_coupled ======================================
+// Substep 0 when solid_per_water > 1: predicts the full-dt_w uncoupled solid trial velocity
+// v_s_star_w = v_s0 + (v_s_1 - v_s0) * (dt_w / dt_s) for drag_fold + cell_classify + project,
+// and saves v_s0 in grid_chem[n].xyz so solid_apply_react_first recovers v_s_1 + frac * react / m_s.
+// Preserves exact hydrostatic pore pressure, Skempton B ≈ 1, and crater impact transfer at
+// DYNAMIC_WATER_SUBSTEPS = 1.
+// Storage buffers: 6 (solids, grid_sfp, grid_sm, grid_svel, grid_chem_fp, grid_chem).
+@compute @workgroup_size(256)
+fn solid_update_coupled(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = gid.x;
+    if (n >= params.grid_dims.w) {
+        return;
+    }
+    let mc = atomicLoad(&grid_sm[n * 4u + 0u]);
+    let mass = fp_decode(mc);
+    if (mass <= params.extra.z) {
+        grid_svel[n] = vec4<f32>(vec3<f32>(0.0), mass);
+        grid_chem[n] = vec4<f32>(0.0);
+        return;
+    }
+    let inv = 1.0 / f32(mc);
+    let v_s0 = vec3<f32>(
+        f32(atomicLoad(&grid_chem_fp[n * 4u + 1u])),
+        f32(atomicLoad(&grid_chem_fp[n * 4u + 2u])),
+        f32(atomicLoad(&grid_chem_fp[n * 4u + 3u]))
+    ) * inv;
+    let v_s1 = solid_update_body(n, mc, mass);
+    grid_chem[n] = vec4<f32>(v_s0, mass);
+    let inv_frac = params.dt / max(solid_dt(), 1.0e-9);
+    let v_star = apply_solid_wall_bcs(n, v_s0 + (v_s1 - v_s0) * inv_frac, mass);
+    grid_svel[n] = vec4<f32>(v_star, mass);
 }
 
 // =================================== g2p_solid =================================================
@@ -493,11 +610,12 @@ fn g2p_solid(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c1 = b1 * dinv;
     let c2 = b2 * dinv;
 
+    let dt_s = solid_dt();
     let sp = length(v);
     if (sp > params.max_speed) {
         v = v * (params.max_speed / sp);
     }
-    x = x + v * params.dt;
+    x = x + v * dt_s;
 
     // Particle-resolution boundary backstop (the g2p_water conventions; the momentum-level
     // friction lives in solid_update).
@@ -533,7 +651,7 @@ fn g2p_solid(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec3<f32>(c0.y, c1.y, c2.y),
         vec3<f32>(c0.z, c1.z, c2.z),
     );
-    let f_trial = (IDENT3 + params.dt * cm) * fm;
+    let f_trial = (IDENT3 + dt_s * cm) * fm;
     let svd = svd3(f_trial);
     let sig = clamp(svd.sigma, vec3<f32>(SIG_MIN), vec3<f32>(SIG_MAX));
     let eps_tr = vec3<f32>(log(sig.x), log(sig.y), log(sig.z));

@@ -80,7 +80,7 @@ impl CoffeeSimApp {
         surface.configure(&gpu.device, &config);
 
         let scene_kind = WebScene::CenterPour;
-        let solver_id = SolverId::Xpbd; // preserve current default behavior
+        let solver_id = SolverId::Twofield; // primary browser WebGPU solver
         let (scene, mats, cfg) = setup_for(scene_kind, solver_id);
         let solver = build_solver(solver_id, &scene, &mats, &cfg, &gpu);
         let mut renderer =
@@ -304,6 +304,21 @@ impl CoffeeSimApp {
         self.solver.metrics().particle_count
     }
 
+    /// Actual compute dispatch count from the active solver, for browser verification.
+    #[wasm_bindgen(js_name = computeDispatches)]
+    pub fn compute_dispatches(&self) -> u32 {
+        self.solver.profile().dispatches_per_frame
+    }
+
+    #[wasm_bindgen(js_name = simulatedSeconds)]
+    pub fn simulated_seconds(&self) -> f32 {
+        self.solver.simulation_progress().map_or(-1.0, |p| p.0)
+    }
+    #[wasm_bindgen(js_name = pendingSeconds)]
+    pub fn pending_seconds(&self) -> f32 {
+        self.solver.simulation_progress().map_or(0.0, |p| p.1)
+    }
+
     // --- scorecard metrics (cached; refreshed by the async sample path, U4) ---
 
     #[wasm_bindgen(js_name = extractionYield)]
@@ -337,38 +352,67 @@ impl CoffeeSimApp {
         configure_renderer(&mut self.renderer, &mats);
         self.renderer.set_solids(&scene.solids); // refresh the cone / cup wireframe for the new scene
         self.camera = OrbitCamera::framing(Vec3::from(scene.box_min), Vec3::from(scene.box_max));
+        if matches!(self.solver_id, SolverId::Mac | SolverId::MacGpu) && !scene.solids.is_empty() {
+            self.camera.target.y = -2.0;
+            self.camera.distance *= 0.7;
+        }
         self.scene_kind = kind;
         self.scene = scene;
         self.mats = mats;
         self.cfg = cfg;
+        self.water_velocity_m_s = 0.12;
+        self.spout = [0.0, 2.5, 0.0];
     }
 }
 
-/// Scene + calibrated materials/config for each web scene. Center Pour mirrors the native viewer's
-/// `v60pour` setup at a browser-friendly resolution; Water Only is the default dam.
-///
-/// `solver_id` lets the coffee scene turn on each solver's coffee-specific gates. Two-field needs
-/// its `tf_*`/`solid_dynamics` flags; XPBD uses the shared wet-cohesion/fines state plus its local
-/// dynamic-pressure impact pass. The non-coffee debug scenes keep the lighter water-only presets.
+/// Scene + calibrated materials/config for each web scene. Center Pour runs the V60 brew on the
+/// primary Unified Two-Field MLS-MPM (`twofield`) solver at a smooth 30–60 fps WebGPU resolution;
+/// `Mac` / `MacGpu` use the coarse staggered-grid parcel preset.
 fn setup_for(kind: WebScene, solver_id: SolverId) -> (Scene, Materials, Config) {
     let scene = kind.build();
-    let twofield = solver_id == SolverId::Twofield;
+    if matches!(solver_id, SolverId::Mac | SolverId::MacGpu) {
+        // Resolved coarse parcels for interactive browser validation (CPU & WebGPU MAC), with
+        // consistent water density (rho_w = 1.0) and dry-grain masses.
+        let mats = Materials {
+            particle_spacing: 0.4,
+            particle_mass: 0.4_f32.powi(3),
+            support_radius: 0.8,
+            grain_diameter: 0.8,
+            grain_mass: 0.4,
+            ..Materials::default()
+        };
+        let mut cfg = Config {
+            absorb_rate: 0.5,
+            extract_rate: 1.0,
+            drag_scale: 0.005,
+            nozzle_radius: 0.35,
+            seed_jitter: 0.0,
+            ..Config::default()
+        };
+        cfg.mac.cell_size = 0.8;
+        cfg.mac.contact_iterations = 24;
+        cfg.mac.gpu_particle_capacity = 4096;
+        if kind == WebScene::UniformBedSaturation {
+            cfg.mac.initial_moisture = 1.0;
+        }
+        if kind == WebScene::PermeabilityComparison {
+            cfg.drag_scale *= 4.0;
+        }
+        return (scene, mats, cfg);
+    }
     match kind {
         // --- main "Scenes" tab + filter/bed debug scenes (full V60 dripper, bed present) ---
-        // All run the calibrated V60-with-bed materials/config; twofield turns on the coupling gates.
         WebScene::CenterPour
         | WebScene::FilterWaterBlock
         | WebScene::OffCenterFilterWallPour
         | WebScene::UniformBedSaturation
         | WebScene::PermeabilityComparison
         | WebScene::ParticleCapacityStress => {
-            let (mats, mut cfg) = v60_bed_setup(twofield);
+            let (mats, mut cfg) = v60_bed_setup();
             if matches!(kind, WebScene::PermeabilityComparison) {
                 // Tighter bed → lower permeability: stiffen the Darcy drag so water ponds and drains
-                // slowly (the rewrite analogue of main's finer-grind Kozeny–Carman bed).
+                // slowly (finer-grind Kozeny–Carman bed).
                 cfg.drag_scale = 0.55;
-                cfg.drag_beta_max = 0.97;
-                cfg.drag_subiters = 8;
             }
             (scene, mats, cfg)
         }
@@ -383,152 +427,94 @@ fn setup_for(kind: WebScene, solver_id: SolverId) -> (Scene, Materials, Config) 
         | WebScene::DamBreakSlosh
         | WebScene::SparseFreeJet
         | WebScene::HighVelocityJetImpact => {
-            let (mats, cfg) = v60_water_setup(twofield);
+            let (mats, cfg) = v60_water_setup();
             (scene, mats, cfg)
         }
 
-        // --- sand-wall: water/solid coupling in a plain box (new; no main equivalent) ---
+        // --- sand-wall: water/solid coupling in a plain box ---
         WebScene::SandWall => {
-            // Box dims are authored at the unit lattice (like dam_through_sand), so keep the default
-            // spacing. Coarse grains (diameter 2× the water pitch) make the wall a few big grains
-            // thick with pores the water threads. For twofield, turn ON the deformable-bed coupling
-            // so the wall is a live skeleton the water percolates through (XPBD ignores these gates).
             let mats = Materials {
                 grain_diameter: 2.0,
                 grain_mass: 3.0,
                 ..Materials::default()
             };
-            let mut cfg = Config {
+            let cfg = Config {
                 max_speed: 25.0,
-                xsph_viscosity_c: 0.02,
+                solid_dynamics: true,
+                tf_absorb_rate: 0.15,
+                tf_wet_cohesion: 4.0,
                 ..Config::default()
             };
-            if twofield {
-                cfg.solid_dynamics = true;
-                cfg.tf_absorb_rate = 0.15;
-                cfg.tf_wet_cohesion = 4.0;
-            }
-            (scene, mats, cfg)
-        }
-
-        // --- seam-static-column: the seam-blend M0 viability scene (docs/plans/2026-07-09-002).
-        // Exactly the verified native-probe configuration (spacing 0.32, saturated bed): the
-        // column stands on the bed via the seam's porous BC. Best viewed with the "Seam blend"
-        // solver; other solvers run it as a plain water-block-on-grains scene and ignore the
-        // prewet knob (twofield gets its deformable bed so the grains are at least live).
-        WebScene::SeamStaticColumn => {
-            let s = 0.32;
-            let mats = Materials {
-                particle_spacing: s,
-                support_radius: 2.0 * s,
-                grain_diameter: 2.0 * s,
-                grain_mass: 10.0,
-                ..Materials::default()
-            };
-            let mut cfg = Config {
-                tf_prewet_sat: 1.0,
-                ..Config::default()
-            };
-            if twofield {
-                cfg.solid_dynamics = true;
-            }
             (scene, mats, cfg)
         }
     }
 }
 
-/// Materials/config for the V60-with-bed family (Center Pour + the filter/bed debug scenes).
-/// Calibrated V60 ratios at a browser-friendly spacing. For twofield, turn on the "full coffee"
-/// coupling gates + the grid-resolvable jet, exactly as the original CenterPour branch did.
-fn v60_bed_setup(twofield: bool) -> (Materials, Config) {
-    let r = 0.16_f32;
-    let mut mats = Materials {
-        particle_spacing: r,
-        support_radius: 2.0 * r,
-        grain_diameter: 2.0 * r,
-        grain_mass: 10.0,
-        ..Materials::default()
-    };
-    let mut cfg = Config {
-        absorb_rate: 0.5,
-        extract_rate: 1.0,
-        nozzle_radius: 0.25,
-        max_speed: 25.0,
-        // Bed permeability: the explicit Darcy drag has a percolation floor of ~g·dt_substep, so at
-        // substeps=1 the bed out-drains the pour and nothing ponds. Halving the substep dt
-        // (substeps=2) plus a stronger drag cap lets a water layer build above the grounds.
-        substeps: 2,
-        drag_beta_max: 0.92,
-        drag_subiters: 6,
-        ..Config::default()
-    };
-    if !twofield {
-        // XPBD coffee gates, calibrated as a conservative first pass:
-        // - impact_scale=4 gives a visibly stronger center impulse without the high-scale churn
-        //   seen in the slow calibration sweep (`tests/xpbd_impact.rs`).
-        // - c_max=0.3 is the existing wet-bed cohesion scale used by the coupling render path:
-        //   enough capillary strength to hold a damp bed, below the clumping regime.
-        // - a small mobile-fines inventory gives the channeling diagnostic something physical to
-        //   amplify; it is not a paper-filter clogging claim.
-        cfg.impact_scale = 4.0;
-        cfg.fines_rate = 0.5;
-        mats.c_max = 0.3;
-        mats.fines_fraction = 0.05;
-    }
-    if twofield {
-        // Two-field coupling: a deformable bed (solid_dynamics) that absorbs water (tf_absorb_rate,
-        // feeding swelling + K(φ)), drains through the filter (tf_filter_floor), and gains wet
-        // cohesion (tf_wet_cohesion). Plus the grid-resolvable jet (≈3.4 cells wide) + speed cap so
-        // the thin nozzle doesn't whip/scatter on the grid. The XPBD path never sees these.
-        cfg.solid_dynamics = true;
-        cfg.tf_absorb_rate = 0.15;
-        cfg.tf_wet_cohesion = 4.0;
-        cfg.tf_filter_floor = true;
-        cfg.nozzle_radius = 0.55;
-        cfg.max_speed = 12.0;
-        // U2/U3 surface-weighted dissipation (starting values; tune by eye via the visual oracle
-        // before pinning numeric gates / flipping production defaults): preserve momentum at the
-        // free surface (small c_surface), damp the bulk, merge-discriminator on, raise the water
-        // crown cap above the global 12.
-        cfg.tf_flip_c_surface = 0.1;
-        cfg.tf_flip_density_gate = 0.5;
-        cfg.tf_flip_div_scale = 1.0;
-        cfg.tf_flip_water_splash_cap = 20.0;
-    }
-    (mats, cfg)
-}
-
-/// Materials/config for the V60 water-only family (Water Only + the cup-water / free-jet debug
-/// scenes): the same cone+cup at the bed resolution, no grounds. For twofield, widen the jet +
-/// lower the speed cap so a thin plunging stream stays grid-resolvable (no trapped-air collapse).
-fn v60_water_setup(twofield: bool) -> (Materials, Config) {
-    let r = 0.16_f32;
+/// Materials/config for the V60-with-bed family on Unified Two-Field MLS-MPM (`twofield`).
+/// Sized for smooth 30–60 fps WebGPU (`spacing = 0.22`, ~47k grid cells) with physically
+/// consistent water density (`particle_mass = spacing³` ⇒ `ρ_w ≈ 1.0`), grain mass
+/// (`ρ_s · V_dry`), deformable bed (`solid_dynamics`), wetting/absorption, extraction, bloom
+/// delay, fines migration, and surface-weighted FLIP splash preservation.
+fn v60_bed_setup() -> (Materials, Config) {
+    let r = 0.22_f32;
+    let d_grain = 2.0 * r;
+    let defaults = Materials::default();
+    let v_dry = std::f32::consts::FRAC_PI_6 * d_grain.powi(3);
     let mats = Materials {
         particle_spacing: r,
         support_radius: 2.0 * r,
-        ..Materials::default()
+        particle_mass: r.powi(3), // ρ_w ≈ 1.0 (consistent with c_sat = 0.08 mass fraction)
+        grain_diameter: d_grain,
+        grain_mass: defaults.rho_ratio * v_dry, // ρ_s / ρ_w == rho_ratio
+        fines_fraction: 0.05,
+        ..defaults
     };
-    let mut cfg = Config {
-        nozzle_radius: 0.25,
-        max_speed: 25.0,
-        // Less velocity-smoothing at the surface so a pour's impact reads as a visible crown.
-        xsph_viscosity_c: 0.02,
+    let cfg = Config {
+        absorb_rate: 0.5,
+        extract_rate: 1.0,
+        fines_rate: 0.5,
+        solid_dynamics: true,
+        tf_absorb_rate: 0.15,
+        tf_bloom_delay: 1.0,
+        tf_wet_cohesion: 4.0,
+        tf_filter_floor: true,
+        nozzle_radius: 0.55,
+        max_speed: 12.0,
+        tf_flip_c_surface: 0.02,
+        tf_flip_density_gate: 0.75,
+        tf_flip_div_scale: 0.35,
+        tf_flip_water_splash_cap: 25.0,
+        tf_density_rate_k: 6.0,
         ..Config::default()
     };
-    if twofield {
-        cfg.nozzle_radius = 0.55;
-        cfg.max_speed = 12.0;
-        // U2/U3 surface-weighted dissipation (starting values; tune by eye — see v60_bed_setup).
-        cfg.tf_flip_c_surface = 0.1;
-        cfg.tf_flip_density_gate = 0.5;
-        cfg.tf_flip_div_scale = 1.0;
-        cfg.tf_flip_water_splash_cap = 20.0;
-    }
+    (mats, cfg)
+}
+
+/// Materials/config for the V60 water-only family on `twofield` (no grounds).
+fn v60_water_setup() -> (Materials, Config) {
+    let r = 0.22_f32;
+    let mats = Materials {
+        particle_spacing: r,
+        support_radius: 2.0 * r,
+        particle_mass: r.powi(3), // ρ_w ≈ 1.0
+        ..Materials::default()
+    };
+    let cfg = Config {
+        nozzle_radius: 0.55,
+        max_speed: 12.0,
+        tf_flip_c_surface: 0.02,
+        tf_flip_density_gate: 0.75,
+        tf_flip_div_scale: 0.35,
+        tf_flip_water_splash_cap: 25.0,
+        tf_density_rate_k: 6.0,
+        ..Config::default()
+    };
     (mats, cfg)
 }
 
 /// Apply the per-material render look (grain radius scale + moisture tint).
 fn configure_renderer(renderer: &mut Renderer, mats: &Materials) {
+    renderer.set_particle_radius(0.5 * mats.particle_spacing);
     renderer.set_grain_radius_scale(mats.grain_diameter / mats.particle_spacing);
     let v_cap =
         mats.r_max * mats.rho_ratio * std::f32::consts::FRAC_PI_6 * mats.grain_diameter.powi(3);

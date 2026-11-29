@@ -57,6 +57,7 @@
 
 pub mod plasticity;
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -68,12 +69,151 @@ use crate::engine::{Metrics, Scene};
 use crate::models::Materials;
 use crate::profiling::Profile;
 use crate::solvers::base::Solver;
-use crate::solvers::pass_recorder::{PassRecorder, TimestampSink};
 use crate::utils::buffers::ParticleBuffers;
 use crate::utils::config::Config;
 use crate::utils::gpu::GpuContext;
 
 const WG: u32 = 256;
+
+/// Periodic non-blocking async metric readback stride (frames; 15 ⇒ ~4 Hz at 60 fps).
+const ASYNC_SAMPLE_STRIDE: u32 = 15;
+const ASYNC_IDLE: u8 = 0;
+const ASYNC_PENDING: u8 = 1;
+const ASYNC_READY: u8 = 2;
+const ASYNC_FAILED: u8 = 3;
+
+/// Per-frame compute recorder supporting both direct and indirect workgroup dispatches.
+/// Batches consecutive dispatches into ONE compute pass when `ts` is `None` (web/WASM),
+/// and writes per-pass begin/end timestamps when `ts` is `Some` (native profiling).
+struct FrameRecorder<'a> {
+    ts: Option<(&'a wgpu::QuerySet, u32)>,
+    open: Option<wgpu::ComputePass<'static>>,
+    cursor: u32,
+    labels: Vec<String>,
+    dispatches: u32,
+}
+
+impl<'a> FrameRecorder<'a> {
+    fn new(ts: Option<(&'a wgpu::QuerySet, u32)>) -> Self {
+        Self {
+            ts,
+            open: None,
+            cursor: 0,
+            labels: Vec::new(),
+            dispatches: 0,
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::ComputePipeline,
+        bind_group: &wgpu::BindGroup,
+        label: &str,
+        groups: u32,
+    ) {
+        self.dispatches += 1;
+        match self.ts {
+            Some((qset, capacity)) => {
+                let tw = if self.cursor + 1 < capacity {
+                    let b = self.cursor;
+                    let e = self.cursor + 1;
+                    self.cursor += 2;
+                    self.labels.push(label.to_string());
+                    Some(wgpu::ComputePassTimestampWrites {
+                        query_set: qset,
+                        beginning_of_pass_write_index: Some(b),
+                        end_of_pass_write_index: Some(e),
+                    })
+                } else {
+                    None
+                };
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: tw,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, Some(bind_group), &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+            None => {
+                if self.open.is_none() {
+                    let pass = enc
+                        .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("twofield-batched"),
+                            timestamp_writes: None,
+                        })
+                        .forget_lifetime();
+                    self.open = Some(pass);
+                }
+                let pass = self.open.as_mut().expect("pass just opened");
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, Some(bind_group), &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+        }
+    }
+
+    fn dispatch_indirect(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::ComputePipeline,
+        bind_group: &wgpu::BindGroup,
+        label: &str,
+        indirect_buf: &wgpu::Buffer,
+        indirect_offset: u64,
+    ) {
+        self.dispatches += 1;
+        match self.ts {
+            Some((qset, capacity)) => {
+                let tw = if self.cursor + 1 < capacity {
+                    let b = self.cursor;
+                    let e = self.cursor + 1;
+                    self.cursor += 2;
+                    self.labels.push(label.to_string());
+                    Some(wgpu::ComputePassTimestampWrites {
+                        query_set: qset,
+                        beginning_of_pass_write_index: Some(b),
+                        end_of_pass_write_index: Some(e),
+                    })
+                } else {
+                    None
+                };
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: tw,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, Some(bind_group), &[]);
+                pass.dispatch_workgroups_indirect(indirect_buf, indirect_offset);
+            }
+            None => {
+                if self.open.is_none() {
+                    let pass = enc
+                        .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("twofield-batched"),
+                            timestamp_writes: None,
+                        })
+                        .forget_lifetime();
+                    self.open = Some(pass);
+                }
+                let pass = self.open.as_mut().expect("pass just opened");
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, Some(bind_group), &[]);
+                pass.dispatch_workgroups_indirect(indirect_buf, indirect_offset);
+            }
+        }
+    }
+
+    fn disable_timestamps(&mut self) {
+        self.ts = None;
+    }
+
+    fn finish(mut self) -> (u32, u32, Vec<String>) {
+        self.open = None;
+        (self.dispatches, self.cursor, self.labels)
+    }
+}
 
 /// Y-coordinate at which un-emitted (dormant) water-pool slots are parked: far below any scene so
 /// the renderer culls them (particles.wgsl matches this with `p.y <= -1.0e8`). Activated slots get
@@ -112,7 +252,12 @@ fn groups(n: u32) -> u32 {
 /// add NO bindings (branches in drag_fold/node_setup/g2p_water). Re-derive when passes are
 /// added. The device requests 9 storage buffers per stage
 /// (`src/utils/gpu.rs::NEEDED_STORAGE_BUFFERS`) — still NOT raised (KTD-7).
-pub const MAX_STORAGE_BUFFERS_PER_ENTRY_POINT: u32 = 7;
+/// Maximum storage buffers bound by any entry point in `twofield` (every compute pass is
+/// audited and runtime-checked to stay ≤ 8 storage buffers per stage — strictly within the
+/// device's 9-buffer WebGPU request in `src/utils/gpu.rs::NEEDED_STORAGE_BUFFERS` and even
+/// the WebGPU 1.0 baseline of 8). Widest passes (8 storage buffers): `grid_clear`,
+/// `cell_classify`, `project`, `chem_grid_solve`, `chem_grain_step`.
+pub const MAX_STORAGE_BUFFERS_PER_ENTRY_POINT: u32 = 8;
 
 /// U3 pressure knobs — defaults of the declared knob grid (KTD-9; the grid itself is pinned
 /// in the header of `tests/twofield_pressure.rs`). The coarse ratio is fine cells per coarse
@@ -183,30 +328,66 @@ pub const WALL_BC_MULTI: f32 = 1.0;
 pub const SURF_FULL_FRAC: f32 = 0.5;
 pub const SURF_MIN_CORNER: f32 = 0.1;
 
-/// U3 dispatch increment over U2's 4, at the default knobs: node_setup + cell_classify +
-/// pre-smooth/post-smooth FINE_SWEEPS + residual + coarse_node_setup +
-/// coarse_cell_setup(+restrict) + COARSE_SWEEPS + prolong_add + project. Each Jacobi sweep is
-/// necessarily its own dispatch (no global sync within a dispatch), which is why this lands
-/// above the plan's rough +6–12 guess — recorded honestly per R8.
-pub const U3_PRESSURE_DISPATCHES: u32 = 7 + COARSE_SWEEPS_DEFAULT + FINE_SWEEPS_DEFAULT;
+/// U3 dispatch increment over U2's 4, at the default knobs: node_tile_census + node_setup +
+/// cell_classify + cell_tile_census + pre/post FINE_SWEEPS + residual + coarse_node_setup +
+/// coarse_cell_setup(+restrict) + COARSE_SWEEPS + prolong_add + project.
+pub const U3_PRESSURE_DISPATCHES: u32 = 9 + COARSE_SWEEPS_DEFAULT + FINE_SWEEPS_DEFAULT;
 
-/// U4 flood-fill sweep budget: each sweep propagates the OUTSIDE label ONE 6-neighbor cell, so
-/// the budget must bound the longest open-air PATH (in cells) from any in-box air cell to the
-/// open top face. The earlier fixed 24 was a miscalculation: it covered the box gate scenes
-/// (tank air column ≈ 16 cells) but NOT the V60 cup, whose air path runs from the cup floor
-/// (y = -8) up through the cone apex and out the box top (y = +10) — ≈ 88 cells at the web
-/// spacing, plus the cup-radius lateral detour. With too few sweeps the cup/cone air never gets
-/// the OUTSIDE label, is misclassified as one enclosed POCKET, and the bubble constraint
-/// (λ ≈ −3000) crushes the standing water into the floor corner (the reported WaterOnly
-/// collapse). The budget is therefore the grid's MANHATTAN DIAMETER — (nx−1)+(ny−1)+(nz−1)
-/// cells — which upper-bounds any monotone 6-neighbor path on the grid regardless of geometry,
-/// rounded UP to even so the final labels land back in the pf_a slot (parity). It is scene-
-/// derived (a per-solver field), not a global constant, because the path length scales with the
-/// grid; cells beyond the budget still degrade conservatively (extra pocket members with
-/// massless nodes — zero row coupling).
+/// Coarse-grid flood sweep budget (6×6×6 shared-memory tiled sweeps on `coarse_dims`): even, min 2.
+fn coarse_flood_sweeps_for(dims: [u32; 3], ratio: u32) -> u32 {
+    let cd = coarse_dims_for(dims, ratio);
+    let diameter = cd[0] + cd[1] + cd[2];
+    let s = diameter.div_ceil(4).max(2);
+    s + (s & 1) // round up to even
+}
+
+/// Fine tiled post-sweep budget after coarse prolongation: covers narrow 1–3 cell wall/rim
+/// channels that cannot contain a 4×4×4 pure-air coarse block (6 cells/sweep, even, min 4).
+fn fine_post_flood_sweeps_for(dims: [u32; 3]) -> u32 {
+    let span = ((dims[0] - 1 + dims[2] - 1) / 2).max(dims[1] - 1);
+    let s = span.div_ceil(6).max(4);
+    s + (s & 1) // round up to even
+}
+
+/// U4 hierarchical flood-fill dispatch count (between `flood_init` and `pocket_mark`):
+/// 2 fine tiled pre-sweeps + `flood_coarse_init` + coarse tiled sweeps + `flood_prolong`
+/// + `fine_post_flood_sweeps_for(dims)` fine tiled post-sweeps.
+///
+/// Crosses large open air chambers via the coarse grid while post-sweeps cover narrow
+/// wall/rim corridors cleanly with exact sealed-cavity topology.
 pub fn flood_sweeps_for(dims: [u32; 3]) -> u32 {
-    let diameter = (dims[0] - 1) + (dims[1] - 1) + (dims[2] - 1);
-    diameter + (diameter & 1) // round up to even
+    4 + coarse_flood_sweeps_for(dims, COARSE_RATIO_DEFAULT) + fine_post_flood_sweeps_for(dims)
+}
+
+/// 1D workgroup count for the 6×6×6 tiled `flood_sweep` over fine cells `(dims − 1)`.
+fn flood_tile_groups(dims: [u32; 3]) -> u32 {
+    let tx = (dims[0] - 1).div_ceil(6).max(1);
+    let ty = (dims[1] - 1).div_ceil(6).max(1);
+    let tz = (dims[2] - 1).div_ceil(6).max(1);
+    tx * ty * tz
+}
+
+/// 1D workgroup count for the 6×6×6 tiled `flood_coarse_sweep` over coarse cells `cdims`.
+fn coarse_flood_tile_groups(cdims: [u32; 3]) -> u32 {
+    let tx = cdims[0].div_ceil(6).max(1);
+    let ty = cdims[1].div_ceil(6).max(1);
+    let tz = cdims[2].div_ceil(6).max(1);
+    tx * ty * tz
+}
+
+/// Number of 16×4×4 fine cell tiles and 16×4×4 fine node tiles (256 threads/tile, coalesced X).
+fn cell_tile_count(dims: [u32; 3]) -> u32 {
+    let tx = (dims[0] - 1).div_ceil(16).max(1);
+    let ty = (dims[1] - 1).div_ceil(4).max(1);
+    let tz = (dims[2] - 1).div_ceil(4).max(1);
+    tx * ty * tz
+}
+
+fn node_tile_count(dims: [u32; 3]) -> u32 {
+    let tx = dims[0].div_ceil(16).max(1);
+    let ty = dims[1].div_ceil(4).max(1);
+    let tz = dims[2].div_ceil(4).max(1);
+    tx * ty * tz
 }
 
 /// U4 dispatch increment for a grid of `dims`: flood_init + flood sweeps + pocket_mark, plus
@@ -255,6 +436,34 @@ pub const U5_DRY_DISPATCHES: u32 = 4;
 /// surface stack (scene-derived through the flood budget) + the U6 coupling passes.
 pub fn dispatches_per_frame_for(dims: [u32; 3]) -> u32 {
     4 + U3_PRESSURE_DISPATCHES + u4_surface_dispatches_for(dims) + U6_COUPLING_DISPATCHES
+}
+
+/// Exact 1:1 Biot coupling threshold: when elastic CFL `substeps <= 10` (covering both default
+/// `grain_mass = 1.5` at 7 substeps and coffee-density `ρ_s = 1.3` at 10 substeps), water and
+/// solid step 1:1 (`s_per_w = 1`) with zero multi-rate extrapolation error. Above 10 (e.g. fine
+/// browser V60 `r = 0.22` at 43 substeps), water/pressure/surface cap at `DYNAMIC_WATER_SUBSTEPS`
+/// (`7`) while cheap solid plasticity subcycles `s_per_w = ceil(substeps / 7)`; chemistry always
+/// runs once per frame.
+const DYNAMIC_EXACT_SUBSTEP_MAX: u32 = 10;
+const DYNAMIC_WATER_SUBSTEPS: u32 = 7;
+
+fn dynamic_substep_split(substeps: u32) -> (u32, u32) {
+    let s = substeps.max(1);
+    if s <= DYNAMIC_EXACT_SUBSTEP_MAX {
+        (s, 1)
+    } else {
+        let w_sub = DYNAMIC_WATER_SUBSTEPS.min(s).max(1);
+        let s_per_w = s.div_ceil(w_sub).max(1);
+        (w_sub, s_per_w)
+    }
+}
+
+/// Compute dispatches per frame in water-present dynamic-bed mode with coupled multi-rate
+/// subcycling (`dynamic_substep_split`).
+pub fn dispatches_per_frame_dynamic(dims: [u32; 3], substeps: u32) -> u32 {
+    let (w_sub, s_per_w) = dynamic_substep_split(substeps);
+    let extra_clear = u32::from(s_per_w > 1);
+    w_sub * (dispatches_per_frame_for(dims) + 3 + extra_clear + 5 * s_per_w.saturating_sub(1))
 }
 
 /// Per-grain solid volume (U6, KTD-8): the sphere volume π/6·d³ each frozen grain scatters
@@ -362,6 +571,27 @@ struct Params {
 // Params is uploaded as a uniform and must stay byte-identical to the WGSL `Params`.
 const _: () = assert!(std::mem::size_of::<Params>() == 272);
 
+/// Uniform brew parameters, byte-mirrored by WGSL `ChemParams` in `common.wgsl` (112 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ChemParams {
+    ext0: [f32; 4], // (extract_rate*k0_fast, extract_rate*k0_slow, extract_rate*k_pore_exch, c_sat)
+    ext1: [f32; 4], // (grind_diameter_um, d_ref_um, ea_over_r, t_ref)
+    ext2: [f32; 4], // (u_half, s_on, v_pore, extract_on)
+    therm: [f32; 4], // (kappa, cp_water, cp_grain, h_amb)
+    therm2: [f32; 4], // (t_amb, pour_t, brew_on, fines_on)
+    gas_fines: [f32; 4], // (k_degas, freshness, fines_rate, fines_crit_flux)
+    gas_fines2: [f32; 4], // (fines_seed_baseline, gas_vol_per_grain, corey_exp, gas_shield_alpha)
+}
+
+const _: () = assert!(std::mem::size_of::<ChemParams>() == 112);
+
+/// Intragranular pore-water mass capacity per grain (constant so Moroney `c_pore * v_pore`
+/// conserves solute mass exactly at all times, regardless of absorption).
+fn grain_pore_capacity(mats: &Materials) -> f32 {
+    0.5 * mats.grain_mass.max(1.0e-6)
+}
+
 /// GPU record for one static SDF solid — byte-identical to the WGSL `Primitive` (64 bytes,
 /// vec4-aligned; mirrors the xpbd packing of `utils::sdf` primitives). Cone radii in `a` are
 /// OUTER wall radii; the cavity surface is `outer − thickness`.
@@ -463,10 +693,14 @@ pub struct TwofieldDiagnostics {
     pub free_water_above_bed: u32,
     /// Sim time (s) when the pond first drained below the drawdown threshold; 0 = not latched.
     pub drawdown_time: f32,
-    /// Flow-evenness placeholder (1.0 = even) — extraction-gated, deferred.
+    /// Azimuthal flow evenness across 8 sectors around the bed axis (`1.0` = perfectly uniform).
     pub evenness: f32,
     /// Peak per-node grid occupancy proxy (max decoded node mass / rest density), latest sample.
     pub max_occupancy: f32,
+    /// Brew extraction yield (extracted solute mass / dry dose mass, e.g. `0.20` = 20% EY).
+    pub extraction_yield: f32,
+    /// Mass-weighted Total Dissolved Solids of brewed/cup water (e.g. `0.013` = 1.3% TDS).
+    pub tds: f32,
 }
 
 pub struct TwofieldSolver {
@@ -483,6 +717,8 @@ pub struct TwofieldSolver {
     solid_count: u32,
     num_nodes: u32,
     num_cells: u32,
+    num_cell_tiles: u32,
+    num_node_tiles: u32,
     /// Pour-emission state (xpbd-shaped volume-consistent emitter).
     inflow: Inflow,
 
@@ -490,16 +726,19 @@ pub struct TwofieldSolver {
     coarse_ratio: u32,
     coarse_sweeps: u32,
     fine_sweeps: u32,
-    // U4 flood-fill budget = grid Manhattan diameter (scene-derived; see `flood_sweeps_for`).
-    flood_sweeps: u32,
+    // U4 hierarchical coarse flood sweep count (even, >= 2).
+    coarse_flood_sweeps: u32,
 
     params_buf: wgpu::Buffer,
     // Canonical particle state, exposed through `ParticleBuffers`: pos.w carries the moisture
-    // lane (water = remaining fraction, grain = absorbed volume), chem = (c, T, _, _).
+    // lane (water = remaining fraction, grain = absorbed volume), chem = water [c_ext, T, fines_susp, 0]
+    // / grain [s_fast, s_slow, c_pore, T].
     pos: Arc<wgpu::Buffer>,
     vel: Arc<wgpu::Buffer>,
     phase: Arc<wgpu::Buffer>,
     chem: Arc<wgpu::Buffer>,
+    // Per-grain auxiliary state [gas_rem, fines_mobile, fines_strained, contact_t].
+    grain_aux: wgpu::Buffer,
     // Per-particle APIC affine matrix C: 3 vec4 rows per particle (see common.wgsl binding 5).
     cmat: wgpu::Buffer,
     // WATER grid field: fixed-point atomic<i32>, 4 lanes per node (mass, mom.xyz).
@@ -507,38 +746,46 @@ pub struct TwofieldSolver {
     // Float grid velocity (.xyz) + node mass (.w) after grid_update; post-projection after
     // the U3 pressure stack. CPU-readable for the divergence/volume gates.
     grid_vel: wgpu::Buffer,
+    // Solid float grid velocity (.xyz) + solid node mass (.w). CPU-readable for mixture div tests.
+    grid_svel: wgpu::Buffer,
     // U6 solid grid field (per-node fixed-point solid volume) + constraint-reaction ledger
     // (per-node vec4: impulse.xyz, ς) — coupling.wgsl bindings 19/20.
     grid_sfp: wgpu::Buffer,
     react: wgpu::Buffer,
-    // Seam-blend reaction hook (docs/plans/2026-07-09-002 U3): grid_sm is retained so
-    // `attach_seam_reaction` can rebind `seam_inject` to a real ledger; seam_uni carries the
-    // per-frame (FP_SCALE / SEAM_IMPULSE_SCALE) / substeps conversion. Unarmed by default.
-    grid_sm: wgpu::Buffer,
-    seam_uni_buf: wgpu::Buffer,
-    seam_armed: bool,
+    // Persistent CO₂ gas & fines grid ping-pong pair (`gas_parity` selects active read buffer).
+    grid_gas_fines_a: wgpu::Buffer,
+    grid_gas_fines_b: wgpu::Buffer,
+    gas_parity: usize,
+    // Indirect 4×4×4 active-tile dispatch arguments (`[cell_tiles,1,1,0, node_tiles,1,1,0]`).
+    tile_args: wgpu::Buffer,
     // U5 dynamic-solid per-particle state (plasticity.wgsl bindings 23/24): deformation
-    // gradient (3 vec4 rows) and (τ, p_c, compaction). The grid_svel node field
-    // (binding 22) lives only inside the bind groups, like the coarse pressure mirrors.
+    // gradient (3 vec4 rows) and (τ, p_c, compaction).
     fmat: wgpu::Buffer,
     sstate: wgpu::Buffer,
     /// `Config::solid_dynamics`: dispatch the U5 dynamic-solid passes instead of the frozen
     /// U6 skeleton.
     solid_dynamic: bool,
-    /// `Config::tf_absorb_rate > 0`: dispatch the U9 moisture phase-change absorption passes
-    /// (`p2g_moisture` + `g2p_absorb`). Off (default) ⇒ the passes are CPU-elided, so the
-    /// U2–U6 suites and existing scenes are byte-unchanged.
+    /// `Config::tf_absorb_rate > 0`: dispatch the U9 moisture phase-change absorption passes.
     absorb_on: bool,
-    // U3 pressure-family state (layouts documented in pressure.wgsl): per-node M̃⁻¹, per-cell
-    // (rhs, active, dbg) meta, and the fine pressure ping-pong pair. The coarse mirrors live
-    // only inside the bind groups.
+    /// Brew chemistry gates (0 dispatches when both false — pure-mechanics zero overhead).
+    brew_on: bool,
+    degas_on: bool,
+    fines_on: bool,
+    // U3 pressure-family state (layouts documented in pressure.wgsl).
     nm: wgpu::Buffer,
     cell_meta: wgpu::Buffer,
     pf_a: wgpu::Buffer,
     pf_b: wgpu::Buffer,
-    // U4 bubble state: [λ_b, δλ_b] (surface.wgsl binding 17).
+    // U4 bubble state: [λ_b, δλ_b, pocket_present] (surface.wgsl binding 17).
     bubble: wgpu::Buffer,
     readback: wgpu::Buffer,
+    // Non-blocking periodic async readback staging buffer: [pos (bytes) | chem (bytes)].
+    async_metrics_buf: wgpu::Buffer,
+    async_metrics_state: Arc<AtomicU8>,
+    async_metrics_gen: u32,
+    async_metrics_water: u32,
+    reset_gen: u32,
+    frame_index: u32,
 
     pipelines: Pipelines,
     ts: Option<Timestamps>,
@@ -547,16 +794,22 @@ pub struct TwofieldSolver {
     dispatches: u32,
     cached_passes: Vec<(String, f32)>,
 
-    // U8 metrics/diagnostics surface (CPU-resident; refreshed by `sample_diagnostics`, returned
-    // by `metrics()`/`diagnostics()` without a GPU sync). `sim_time` advances every `step`.
+    // Brew & drawdown diagnostics (CPU-resident; refreshed both asynchronously in step() and
+    // synchronously in sample_diagnostics(); getters never sync).
     sim_time: f32,
     bed_top_seed: f32,
+    cup_apex_y: Option<f32>,
+    initial_solute_total: f64,
+    dry_dose_mass: f64,
+    v_pore: f32,
     pond_peak: u32,
     cached_diag: TwofieldDiagnostics,
 
     // Retained for reset (exact, deterministic re-seed; pool-padded layout).
     initial_positions: Vec<[f32; 4]>,
     initial_phases: Vec<u32>,
+    initial_chem: Vec<[f32; 4]>,
+    initial_grain_aux: Vec<[f32; 4]>,
     initial_water: u32,
 }
 
@@ -606,44 +859,51 @@ fn disc_basis(dir: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 struct Pipelines {
     grid_clear: (wgpu::ComputePipeline, wgpu::BindGroup),
     p2g_water: (wgpu::ComputePipeline, wgpu::BindGroup),
-    // U6 coupling family: solid-mass P2G + the exponential drag fold (which owns the grid
-    // forces + BCs — see coupling.wgsl).
+    // U6 coupling family: solid-mass P2G + exponential drag fold (ping-ponged on gas_parity).
     p2g_solid: (wgpu::ComputePipeline, wgpu::BindGroup),
-    drag_fold: (wgpu::ComputePipeline, wgpu::BindGroup),
+    drag_fold: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
     // U9 moisture phase-change absorption (dispatched only when Config::tf_absorb_rate > 0).
     p2g_moisture: (wgpu::ComputePipeline, wgpu::BindGroup),
     g2p_absorb: (wgpu::ComputePipeline, wgpu::BindGroup),
-    // U5 plasticity family (dispatched only in dynamic mode; p2g_solid_dyn replaces
-    // p2g_solid 1:1 there).
+    // U5 plasticity family (dispatched only in dynamic mode).
+    solid_grid_clear: (wgpu::ComputePipeline, wgpu::BindGroup),
     p2g_solid_dyn: (wgpu::ComputePipeline, wgpu::BindGroup),
     solid_update: (wgpu::ComputePipeline, wgpu::BindGroup),
+    solid_update_coupled: (wgpu::ComputePipeline, wgpu::BindGroup),
+    solid_apply_react_first: (wgpu::ComputePipeline, wgpu::BindGroup),
+    solid_apply_react: (wgpu::ComputePipeline, wgpu::BindGroup),
     g2p_solid: (wgpu::ComputePipeline, wgpu::BindGroup),
-    // Seam-blend reaction hook (U3): built with a dummy ledger, rebound + armed by
-    // `attach_seam_reaction`; dispatched only in the dry-dynamic branch when armed.
-    seam_inject: (wgpu::ComputePipeline, wgpu::BindGroup),
     grid_update: (wgpu::ComputePipeline, wgpu::BindGroup),
     g2p_water: (wgpu::ComputePipeline, wgpu::BindGroup),
-    // U3 pressure family. The Jacobi sweeps ping-pong the pressure pair by swapping which
-    // buffer sits at the src/dst binding indices (two bind-group variants, index = sweep % 2);
-    // prolong/project carry parity variants selecting the final-parity buffer.
+    // 4×4×4 active-tile census passes for indirect fine-grid dispatch.
+    node_tile_census: (wgpu::ComputePipeline, wgpu::BindGroup),
+    cell_tile_census: (wgpu::ComputePipeline, wgpu::BindGroup),
+    // U3 pressure family.
     node_setup: (wgpu::ComputePipeline, wgpu::BindGroup),
     cell_classify: (wgpu::ComputePipeline, wgpu::BindGroup),
     residual: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
     coarse_node_setup: (wgpu::ComputePipeline, wgpu::BindGroup),
     coarse_cell_setup: (wgpu::ComputePipeline, wgpu::BindGroup),
     jacobi_coarse: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
-    // prolong_add variants indexed [current-p parity][coarse-final parity].
     prolong_add: (wgpu::ComputePipeline, [[wgpu::BindGroup; 2]; 2]),
     jacobi_fine: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
     project: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
-    // U4 surface family: flood fill (label ping-pong in the pressure slots), pocket marking,
-    // and the single-workgroup bubble-row solves at each level (parity variants like the
-    // sweeps they precede).
+    // U4 hierarchical surface family.
     flood_init: (wgpu::ComputePipeline, wgpu::BindGroup),
     flood_sweep: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
+    flood_coarse_init: (wgpu::ComputePipeline, wgpu::BindGroup),
+    flood_coarse_sweep: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
+    flood_prolong: (wgpu::ComputePipeline, wgpu::BindGroup),
     pocket_mark: (wgpu::ComputePipeline, wgpu::BindGroup),
     bubble_fine: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
     bubble_coarse: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
+    // Brew chemistry / thermal / CO₂ bloom / fines family (gated off in pure-mechanics scenes).
+    chem_clear: (wgpu::ComputePipeline, wgpu::BindGroup),
+    chem_p2g: (wgpu::ComputePipeline, wgpu::BindGroup),
+    chem_grid_solve: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
+    chem_grain_step: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
+    chem_water_gather: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
+    gas_advect_vent: (wgpu::ComputePipeline, [wgpu::BindGroup; 2]),
     // Test-only operator taps (never dispatched in step; zero budget impact).
     dbg_div: (wgpu::ComputePipeline, wgpu::BindGroup),
     dbg_grad: (wgpu::ComputePipeline, wgpu::BindGroup),
@@ -790,6 +1050,37 @@ impl TwofieldSolver {
     pub fn read_velocities(&self) -> Vec<[f32; 4]> {
         let bytes = (self.params.particle_count as u64) * 16;
         bytemuck::cast_slice(&self.read_bytes(&self.vel, bytes)).to_vec()
+    }
+
+    /// Read back per-particle chemistry state (dev/test only — stalls):
+    /// water `[c_ext, temp, fines_susp, 0]`, grain `[s_fast, s_slow, c_pore, temp]`.
+    pub fn read_chem(&self) -> Vec<[f32; 4]> {
+        let bytes = (self.params.particle_count as u64) * 16;
+        bytemuck::cast_slice(&self.read_bytes(&self.chem, bytes)).to_vec()
+    }
+
+    /// Read back per-grain auxiliary brew state (dev/test only — stalls):
+    /// `[gas_rem, fines_mobile, fines_strained, contact_t]`.
+    pub fn read_grain_aux(&self) -> Vec<[f32; 4]> {
+        let bytes = (self.solid_count.max(1) as u64) * 16;
+        bytemuck::cast_slice(&self.read_bytes(&self.grain_aux, bytes)).to_vec()
+    }
+
+    /// Read back the active per-node gas & fines grid (dev/test only — stalls):
+    /// `[gas_vol, fines_delta_vol, f_str_n, s_gas]`.
+    pub fn read_gas_fines(&self) -> Vec<[f32; 4]> {
+        let buf = if self.gas_parity == 0 {
+            &self.grid_gas_fines_a
+        } else {
+            &self.grid_gas_fines_b
+        };
+        let bytes = (self.num_nodes as u64) * 16;
+        bytemuck::cast_slice(&self.read_bytes(buf, bytes)).to_vec()
+    }
+
+    /// Intragranular pore-water mass capacity per grain (`v_pore`, for solute conservation audits).
+    pub fn grain_pore_volume(&self) -> f32 {
+        self.v_pore
     }
 
     /// Read back the per-particle phase tags (dev/test only — stalls the GPU).
@@ -943,6 +1234,7 @@ impl TwofieldSolver {
         self.coarse_ratio = coarse_ratio;
         self.coarse_sweeps = coarse_sweeps;
         self.fine_sweeps = fine_sweeps;
+        self.coarse_flood_sweeps = coarse_flood_sweeps_for([d[0], d[1], d[2]], coarse_ratio);
     }
 
     /// Set the live water count (dev/test only — state-replay support for the decay gates;
@@ -1002,13 +1294,36 @@ impl TwofieldSolver {
     }
 
     /// Dispatch the U6 `drag_fold` pass standalone on the current grid state (dev/test only;
-    /// uses the last-uploaded params — dt = 1/60 from build until a `step()` ran).
+    /// uses the last-uploaded params — dt = 1/60 from build until a `step()` ran). Runs
+    /// `node_tile_census` first so indirect active-tile dispatch covers all populated nodes.
     pub fn run_drag_for_test(&self) {
-        self.run_dbg(
-            &self.pipelines.drag_fold.0,
-            &self.pipelines.drag_fold.1,
-            groups(self.num_nodes).max(1),
-        );
+        let init_args: [u32; 8] = [0, 1, 1, 0, 0, 1, 1, 0];
+        self.queue
+            .write_buffer(&self.tile_args, 0, bytemuck::cast_slice(&init_args));
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("twofield-drag-dbg"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("node_tile_census"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.node_tile_census.0);
+            pass.set_bind_group(0, Some(&self.pipelines.node_tile_census.1), &[]);
+            pass.dispatch_workgroups(self.num_node_tiles.max(1), 1, 1);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("drag_fold"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.drag_fold.0);
+            pass.set_bind_group(0, Some(&self.pipelines.drag_fold.1[self.gas_parity]), &[]);
+            pass.dispatch_workgroups_indirect(&self.tile_args, 16);
+        }
+        self.queue.submit(Some(enc.finish()));
     }
 
     /// Toggle the U6 open-base drained-column mode (dev/test only; applies from the next
@@ -1237,39 +1552,6 @@ impl TwofieldSolver {
             .write_buffer(&self.grid_vel, 0, bytemuck::cast_slice(v));
     }
 
-    /// Attach the seam-blend water solver's per-node reaction ledger (docs/plans/
-    /// 2026-07-09-002 U3): rebind `seam_inject` to the real buffer and arm its dry-branch
-    /// dispatch. The ledger's impulses (pbmpm SEAM_IMPULSE_SCALE fixed point) are added into
-    /// grid_sm each substep at (FP_SCALE / SEAM_IMPULSE_SCALE) / substeps, so exactly one
-    /// full ledger lands per frame. The caller (the seam) zeroes the ledger after the frame.
-    pub fn attach_seam_reaction(&mut self, ledger: &wgpu::Buffer) {
-        let layout = self.pipelines.seam_inject.0.get_bind_group_layout(0);
-        self.pipelines.seam_inject.1 =
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("seam_inject"),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.params_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 21,
-                        resource: self.grid_sm.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 28,
-                        resource: ledger.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 29,
-                        resource: self.seam_uni_buf.as_entire_binding(),
-                    },
-                ],
-            });
-        self.seam_armed = true;
-    }
-
     /// Overwrite the fine pressure field (slot pf_a, which `dbg_grad` reads; dev/test only).
     pub fn write_pressure_for_test(&self, p: &[f32]) {
         assert_eq!(p.len(), self.num_cells as usize, "one f32 per fine cell");
@@ -1297,10 +1579,16 @@ impl TwofieldSolver {
         bytemuck::cast_slice(&self.read_bytes(&self.nm, bytes)).to_vec()
     }
 
+    /// Read back the float solid grid velocities (.xyz) + solid node masses (.w) (dev/test only).
+    pub fn read_solid_grid_velocities(&self) -> Vec<[f32; 4]> {
+        let bytes = (self.num_nodes as u64) * 16;
+        bytemuck::cast_slice(&self.read_bytes(&self.grid_svel, bytes)).to_vec()
+    }
+
     /// Read back the frame's solved pressure (the final-parity ping-pong buffer the project
     /// pass consumed; dev/test only — stalls).
     pub fn read_pressure(&self) -> Vec<f32> {
-        let buf = if self.fine_sweeps.is_multiple_of(2) {
+        let buf = if self.pressure_parity() == 0 {
             &self.pf_a
         } else {
             &self.pf_b
@@ -1407,50 +1695,147 @@ impl TwofieldSolver {
         self.sample_brew_diagnostics();
     }
 
-    /// Refresh the brew metrics (free-water-above-bed → drawdown latch, occupancy proxy) from a
-    /// position/phase snapshot (blocking reads — folded into `sample_diagnostics`). The
-    /// drawdown event latches `sim_time` when the pond above the seeded bed surface first
-    /// drains below a small fraction of its peak; water-only / bed-less scenes never pond, so
-    /// drawdown stays 0. Evenness/yield/TDS remain placeholders (extraction deferred).
-    fn sample_brew_diagnostics(&mut self) {
-        // Read the live particle prefix only (the dormant tail is parked, phase noise-free).
-        let live = (self.water_count + self.solid_count) as usize;
-        if live == 0 {
+    /// Compute live brew metrics (`extraction_yield`, `tds`, `evenness`, `drawdown_time`, pond
+    /// count) from a CPU snapshot of `(pos, chem)`. Shared between the blocking `sample_diagnostics`
+    /// path and the non-blocking async `step()` harvest path.
+    fn compute_brew_metrics(
+        &mut self,
+        pos: &[[f32; 4]],
+        chem: &[[f32; 4]],
+        live_water: u32,
+        max_occ: Option<f32>,
+    ) {
+        if live_water == 0 && self.solid_count == 0 {
             return;
         }
-        let pos = self.read_positions();
-        let phase = self.read_phases();
-        let n = live.min(pos.len()).min(phase.len());
+        let w_end = (live_water as usize).min(pos.len()).min(chem.len());
+        let s_start = (self.water_capacity as usize)
+            .min(pos.len())
+            .min(chem.len());
+        let s_end = (s_start + self.solid_count as usize)
+            .min(pos.len())
+            .min(chem.len());
         let bed_top = self.bed_top_seed;
-        let mut above = 0u32;
+
         let mut max_y_grain = f32::NEG_INFINITY;
-        for i in 0..n {
-            let p = pos[i];
-            if phase[i] == 0 {
-                // Live water carries pos.w (moisture lane) > 0; parked slots are at the corner.
-                if p[3] > 0.0 && p[1] > bed_top {
-                    above += 1;
-                }
-            } else {
+        let (cx, cz) = if s_end > s_start {
+            let mut sx = 0.0f64;
+            let mut sz = 0.0f64;
+            for p in &pos[s_start..s_end] {
+                sx += p[0] as f64;
+                sz += p[2] as f64;
                 max_y_grain = max_y_grain.max(p[1]);
             }
+            let cnt = (s_end - s_start) as f64;
+            ((sx / cnt) as f32, (sz / cnt) as f32)
+        } else {
+            (
+                0.5 * (self.params.box_min[0] + self.params.box_max[0]),
+                0.5 * (self.params.box_min[2] + self.params.box_max[2]),
+            )
+        };
+
+        let mut above = 0u32;
+        let mut sectors = [0u32; 8];
+        let mut in_bed_water = 0u32;
+        let mut cup_mass = 0.0f64;
+        let mut cup_solute = 0.0f64;
+        let mut cup_count = 0u32;
+        let mut all_mass = 0.0f64;
+        let mut all_solute = 0.0f64;
+        let mut brewed_mass = 0.0f64;
+        let mut brewed_solute = 0.0f64;
+        let m_w_base = self.params.particle_mass as f64;
+        let roundoff = self.params.wet0[3];
+
+        for i in 0..w_end {
+            let p = pos[i];
+            if p[3] <= roundoff || p[1] <= -1.0e8 {
+                continue; // drained ghost or dormant water
+            }
+            if p[1] > bed_top {
+                above += 1;
+            }
+            if p[1] >= self.params.box_min[1] {
+                let dx = p[0] - cx;
+                let dz = p[2] - cz;
+                if dx * dx + dz * dz > 1.0e-6 {
+                    let ang = dz.atan2(dx) + std::f32::consts::PI;
+                    let bin = ((ang / std::f32::consts::TAU) * 8.0).floor() as usize;
+                    sectors[bin.min(7)] += 1;
+                    in_bed_water += 1;
+                }
+            }
+            let mw = m_w_base * (p[3].clamp(0.0, 1.0) as f64);
+            let c_ext = (chem[i][0].max(0.0)) as f64;
+            all_mass += mw;
+            all_solute += mw * c_ext;
+            if c_ext > 1.0e-6 {
+                brewed_mass += mw;
+                brewed_solute += mw * c_ext;
+            }
+            if let Some(apex_y) = self.cup_apex_y {
+                if p[1] < apex_y {
+                    cup_mass += mw;
+                    cup_solute += mw * c_ext;
+                    cup_count += 1;
+                }
+            }
         }
-        // Occupancy proxy: peak node mass / rest density (the dense-region indicator; cheap,
-        // no extra GPU pass — read from the float grid the last project wrote).
-        let max_occ = self
-            .read_grid_velocities()
-            .iter()
-            .map(|v| v[3])
-            .fold(0.0f32, f32::max)
-            / self.params.extra[0].max(1.0e-6);
+
+        let evenness = if in_bed_water >= 8 {
+            let mean = in_bed_water as f32 / 8.0;
+            let var = sectors
+                .iter()
+                .map(|&c| {
+                    let d = c as f32 - mean;
+                    d * d
+                })
+                .sum::<f32>()
+                / 8.0;
+            let cv = var.sqrt() / mean.max(1.0e-6);
+            (1.0 - cv).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        // Extraction yield: extracted solute mass / dry coffee dose mass.
+        let extraction_yield = if self.brew_on && self.dry_dose_mass > 1.0e-9 && s_end > s_start {
+            let vp = self.v_pore as f64;
+            let mut rem_solute = 0.0f64;
+            for ch in &chem[s_start..s_end] {
+                rem_solute +=
+                    ch[0].max(0.0) as f64 + ch[1].max(0.0) as f64 + (ch[2].max(0.0) as f64) * vp;
+            }
+            let extracted = (self.initial_solute_total - rem_solute).max(0.0);
+            (extracted / self.dry_dose_mass).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+
+        // TDS: prefer cup water below V60 apex once >= 8 cup particles exist; else brewed/all water.
+        let tds = if self.brew_on {
+            if cup_count >= 8 && cup_mass > 1.0e-9 {
+                (cup_solute / cup_mass) as f32
+            } else if brewed_mass > 1.0e-9 {
+                (brewed_solute / brewed_mass) as f32
+            } else if all_mass > 1.0e-9 {
+                (all_solute / all_mass) as f32
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
 
         let mut diag = self.cached_diag;
         diag.free_water_above_bed = above;
-        diag.evenness = 1.0; // placeholder until extraction lands
-        diag.max_occupancy = max_occ;
-        // Drawdown latch: only meaningful on a bedded scene (a real surface above the floor).
-        // Track the peak pond, latch when it first falls below 10% of that peak with grains
-        // present (the pond has drained through/around the bed).
+        diag.evenness = evenness;
+        diag.extraction_yield = extraction_yield;
+        diag.tds = tds;
+        if let Some(occ) = max_occ {
+            diag.max_occupancy = occ;
+        }
         if self.solid_count > 0 && max_y_grain.is_finite() {
             self.pond_peak = self.pond_peak.max(above);
             if diag.drawdown_time == 0.0
@@ -1461,6 +1846,67 @@ impl TwofieldSolver {
             }
         }
         self.cached_diag = diag;
+    }
+
+    /// Blocking brew diagnostics refresh (used by tests/examples via `sample_diagnostics`).
+    fn sample_brew_diagnostics(&mut self) {
+        if self.water_count == 0 && self.solid_count == 0 {
+            return;
+        }
+        let pos = self.read_positions();
+        let chem = self.read_chem();
+        let max_occ = self
+            .read_grid_velocities()
+            .iter()
+            .map(|v| v[3])
+            .fold(0.0f32, f32::max)
+            / self.params.extra[0].max(1.0e-6);
+        self.compute_brew_metrics(&pos, &chem, self.water_count, Some(max_occ));
+    }
+
+    /// Non-blocking harvest of any completed async metric readback (WASM-safe, zero GPU stalls).
+    fn poll_async_metrics(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
+        let state = self.async_metrics_state.load(Ordering::Acquire);
+        if state == ASYNC_READY {
+            let n = self.params.particle_count as usize;
+            let bytes = (n as u64) * 16;
+            if bytes > 0 {
+                let is_fresh = self.async_metrics_gen == self.reset_gen;
+                let (pos, chem) = {
+                    let mapped = self
+                        .async_metrics_buf
+                        .slice(0..(2 * bytes))
+                        .get_mapped_range();
+                    if is_fresh {
+                        let p: Vec<[f32; 4]> =
+                            bytemuck::cast_slice(&mapped[..(bytes as usize)]).to_vec();
+                        let c: Vec<[f32; 4]> =
+                            bytemuck::cast_slice(&mapped[(bytes as usize)..(2 * bytes as usize)])
+                                .to_vec();
+                        (Some(p), Some(c))
+                    } else {
+                        (None, None)
+                    }
+                };
+                self.async_metrics_buf.unmap();
+                self.async_metrics_state
+                    .store(ASYNC_IDLE, Ordering::Release);
+                if let (Some(p), Some(c)) = (pos, chem) {
+                    self.compute_brew_metrics(&p, &c, self.async_metrics_water, None);
+                }
+            } else {
+                self.async_metrics_buf.unmap();
+                self.async_metrics_state
+                    .store(ASYNC_IDLE, Ordering::Release);
+            }
+        } else if state == ASYNC_FAILED {
+            self.async_metrics_state
+                .store(ASYNC_IDLE, Ordering::Release);
+        }
     }
 
     /// Latest sampled brew diagnostics (CPU-resident; the getters never sync). Mirrors
@@ -1558,8 +2004,18 @@ impl Solver for TwofieldSolver {
         };
 
         let params = Params {
-            box_min: [scene.box_min[0], scene.box_min[1], scene.box_min[2], 0.0],
-            box_max: [scene.box_max[0], scene.box_max[1], scene.box_max[2], 0.0],
+            box_min: [
+                scene.box_min[0],
+                scene.box_min[1],
+                scene.box_min[2],
+                1.0 / 60.0,
+            ],
+            box_max: [
+                scene.box_max[0],
+                scene.box_max[1],
+                scene.box_max[2],
+                mats.swelling_fraction.clamp(0.0, 1.0),
+            ],
             gravity: [scene.gravity[0], scene.gravity[1], scene.gravity[2], 0.0],
             grid_origin: [origin[0], origin[1], origin[2], cell],
             grid_dims: [dims[0], dims[1], dims[2], num_nodes],
@@ -1632,7 +2088,11 @@ impl Solver for TwofieldSolver {
             // traps a spurious crushing pocket under multi (same failure mode a prior one-sided
             // wall BC hit). Resolve that before defaulting MULTI / retiring the selector.
             // Tests override via set_relief_for_test / set_wall_bc_mode_for_test.
-            dbg: [1.0, WALL_BC_SINGLE, 0.0, 0.0],
+            dbg: if cfg.tf_density_rate_k > 0.0 {
+                [1.0, WALL_BC_MULTI, cfg.tf_density_rate_k, 1.0]
+            } else {
+                [1.0, WALL_BC_SINGLE, 0.0, 0.0]
+            },
             // U1 surface-weighted dissipation knob: (c_surface, density_gate, div_scale,
             // water_splash_cap). Default DISABLED (c_surface = 1.0 ⇒ pure-PIC; div_scale = 0 ⇒
             // merge off; water_splash_cap = 0 ⇒ global max_speed), so g2p_water is byte-identical
@@ -1649,6 +2109,81 @@ impl Solver for TwofieldSolver {
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+
+        // Brew chemistry / thermal / CO₂ bloom / fines parameters + particle seeding.
+        let brew_on = cfg.extract_rate > 0.0 && solid_count > 0;
+        let degas_on = brew_on && mats.freshness > 0.0 && mats.k_degas > 0.0;
+        let fines_on = cfg.fines_rate > 0.0 && mats.fines_fraction > 0.0 && solid_count > 0;
+        let v_pore = grain_pore_capacity(mats);
+        let v_dry_grain = grain_volume(mats.grain_diameter);
+        let fines_seed_baseline =
+            crate::models::fines::fines_seed(v_dry_grain, mats.fines_fraction);
+        // Fresh coffee releases ~2.5 grain volumes of free CO₂ across the bloom duration.
+        let gas_vol_per_grain = 2.5 * v_dry_grain;
+        let chem_params = ChemParams {
+            ext0: [
+                cfg.extract_rate * mats.k0_fast,
+                cfg.extract_rate * mats.k0_slow,
+                cfg.extract_rate * mats.k_pore_exch,
+                mats.c_sat,
+            ],
+            ext1: [
+                mats.grind_diameter_um,
+                crate::models::extraction::DEFAULT_GRIND_DIAMETER_UM,
+                mats.ea_over_r,
+                mats.t_ref,
+            ],
+            ext2: [
+                mats.u_half,
+                mats.s_on,
+                v_pore,
+                if brew_on { 1.0 } else { 0.0 },
+            ],
+            therm: [mats.kappa, mats.cp_water, mats.cp_grain, mats.h_amb],
+            therm2: [
+                mats.t_amb,
+                mats.pour_t,
+                if brew_on { 1.0 } else { 0.0 },
+                if fines_on { 1.0 } else { 0.0 },
+            ],
+            gas_fines: [
+                mats.k_degas,
+                mats.freshness.clamp(0.0, 1.0),
+                cfg.fines_rate,
+                mats.fines_crit_flux,
+            ],
+            gas_fines2: [
+                fines_seed_baseline,
+                gas_vol_per_grain,
+                crate::models::degassing::COREY_EXPONENT,
+                crate::models::degassing::GAS_SHIELD_ALPHA,
+            ],
+        };
+        let chem_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("twofield-chem-params"),
+            contents: bytemuck::bytes_of(&chem_params),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        // Seed initial chem & grain_aux:
+        //   water: [0.0, pour_t, 0.0, 0.0]
+        //   grain: [s_fast, s_slow, 0.0, t_amb] (Moroney fast_fraction_for_grind split)
+        //   grain_aux: [initial_gas(freshness), fines_seed, 0.0, 0.0]
+        let f_fast = crate::models::extraction::fast_fraction_for_grind(mats.grind_diameter_um);
+        let m_sol_grain = mats.grain_mass * mats.soluble_fraction;
+        let (s_fast_seed, s_slow_seed) = crate::models::extraction::split(m_sol_grain, f_fast);
+        let mut initial_chem = Vec::with_capacity(particle_count as usize);
+        for _ in 0..water_capacity {
+            initial_chem.push([0.0, mats.pour_t, 0.0, 0.0]);
+        }
+        for _ in 0..solid_count {
+            initial_chem.push([s_fast_seed, s_slow_seed, 0.0, mats.t_amb]);
+        }
+        let gas_seed = crate::models::degassing::initial_gas(mats.freshness);
+        let initial_grain_aux =
+            vec![[gas_seed, fines_seed_baseline, 0.0, 0.0]; solid_count as usize];
+        let dry_dose_mass = solid_count as f64 * mats.grain_mass as f64;
+        let initial_solute_total = solid_count as f64 * (s_fast_seed as f64 + s_slow_seed as f64);
 
         let n = particle_count.max(1) as u64;
         let vec4 = n * 16;
@@ -1670,13 +2205,19 @@ impl Solver for TwofieldSolver {
             n * 4,
             wgpu::BufferUsages::COPY_SRC,
         ));
-        // Chem/thermal lanes (c, T, _, _); zero-initialized by wgpu until the extraction units.
         let chem = Arc::new(Self::storage(
             &device,
             "twofield-chem",
             vec4,
             wgpu::BufferUsages::COPY_SRC,
         ));
+        let ns = solid_count.max(1) as u64;
+        let grain_aux = Self::storage(
+            &device,
+            "twofield-grain-aux",
+            ns * 16,
+            wgpu::BufferUsages::COPY_SRC,
+        );
         // APIC C matrices: 3 vec4 rows per particle, zero-initialized (C = 0 at rest).
         // COPY_SRC for the snapshot/replay readback in the U3 divergence-decay gate.
         let cmat = Self::storage(
@@ -1698,6 +2239,12 @@ impl Solver for TwofieldSolver {
             grid_bytes,
             wgpu::BufferUsages::COPY_SRC,
         );
+        let grid_vel_old = Self::storage(
+            &device,
+            "twofield-grid-vel-old",
+            grid_bytes,
+            wgpu::BufferUsages::empty(),
+        );
         // U6 SOLID grid field: per-node solid volume, one fixed-point lane (coupling.wgsl).
         let grid_sfp = Self::storage(
             &device,
@@ -1705,46 +2252,73 @@ impl Solver for TwofieldSolver {
             (num_nodes.max(1) as u64) * 4,
             wgpu::BufferUsages::COPY_SRC,
         );
-        // U6 constraint-reaction ledger: per-node vec4 (impulse.xyz, ς) — readable for the
-        // buoyant-reaction gate.
+        // U6 constraint-reaction ledger: per-node vec4 (impulse.xyz, ς).
         let react_buf = Self::storage(
             &device,
             "twofield-react",
             grid_bytes,
             wgpu::BufferUsages::COPY_SRC,
         );
-        // U5 dynamic-solid buffers (allocated regardless of mode — bind groups need them;
-        // dormant in frozen mode). Per-solid state is solid-local indexed.
+        // U5 dynamic-solid buffers.
         let grid_sm = Self::storage(
             &device,
             "twofield-grid-sm",
             grid_bytes,
             wgpu::BufferUsages::empty(),
         );
-        // Seam-blend hook buffers (U3): a 16-byte dummy ledger (rebound to the real one by
-        // attach_seam_reaction) and the per-frame scale uniform.
-        let seam_dummy = Self::storage(&device, "tf-seam-dummy", 16, wgpu::BufferUsages::empty());
-        let seam_uni_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tf-seam-uni"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let grid_svel = Self::storage(
             &device,
             "twofield-grid-svel",
             grid_bytes,
-            wgpu::BufferUsages::empty(),
+            wgpu::BufferUsages::COPY_SRC,
         );
-        // U9 moisture grid field: 2 fixed-point lanes per node (water supply S, grain demand D).
+        // U9 moisture grid field (2 fixed-point lanes per node; reused for fines in chemistry).
         let grid_moist = Self::storage(
             &device,
             "twofield-grid-moist",
             (num_nodes.max(1) as u64) * 8,
             wgpu::BufferUsages::empty(),
         );
-        let ns = solid_count.max(1) as u64;
+        // Chemistry / thermal / CO₂ gas / fines grid buffers.
+        let grid_chem_fp = Self::storage(
+            &device,
+            "twofield-grid-chem-fp",
+            grid_bytes,
+            wgpu::BufferUsages::empty(),
+        );
+        let grid_chem = Self::storage(
+            &device,
+            "twofield-grid-chem",
+            grid_bytes,
+            wgpu::BufferUsages::empty(),
+        );
+        let grid_gas_fines_a = Self::storage(
+            &device,
+            "twofield-grid-gas-fines-a",
+            grid_bytes,
+            wgpu::BufferUsages::COPY_SRC,
+        );
+        let grid_gas_fines_b = Self::storage(
+            &device,
+            "twofield-grid-gas-fines-b",
+            grid_bytes,
+            wgpu::BufferUsages::COPY_SRC,
+        );
+        // 4×4×4 active-tile indirect dispatch buffers.
+        let num_cell_tiles = cell_tile_count(dims);
+        let num_node_tiles = node_tile_count(dims);
+        let tile_args = Self::storage(
+            &device,
+            "twofield-tile-args",
+            32,
+            wgpu::BufferUsages::INDIRECT,
+        );
+        let active_tiles = Self::storage(
+            &device,
+            "twofield-active-tiles",
+            ((num_cell_tiles + num_node_tiles).max(1) as u64) * 4,
+            wgpu::BufferUsages::empty(),
+        );
         let fmat = Self::storage(
             &device,
             "twofield-fmat",
@@ -1760,6 +2334,7 @@ impl Solver for TwofieldSolver {
         if solid_count > 0 {
             queue.write_buffer(&fmat, 0, bytemuck::cast_slice(&identity_rows(solid_count)));
             queue.write_buffer(&sstate, 0, bytemuck::cast_slice(&fresh_sstate(solid_count)));
+            queue.write_buffer(&grain_aux, 0, bytemuck::cast_slice(&initial_grain_aux));
         }
         // U3 pressure-family buffers (layouts in pressure.wgsl).
         let nm = Self::storage(
@@ -1848,6 +2423,7 @@ impl Solver for TwofieldSolver {
         if particle_count > 0 {
             queue.write_buffer(&pos, 0, bytemuck::cast_slice(&positions));
             queue.write_buffer(&phase, 0, bytemuck::cast_slice(&phases));
+            queue.write_buffer(&chem, 0, bytemuck::cast_slice(&initial_chem));
         }
         // One readback scratch big enough for the largest readable buffer (particle vec4s,
         // affine rows at 48 B/particle, grid lanes, or the 32 B/node M̃⁻¹ matrices).
@@ -1857,21 +2433,23 @@ impl Solver for TwofieldSolver {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        // Non-blocking async metric staging buffer: holds [pos | chem] (2 * n * 16 bytes).
+        let async_metrics_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("twofield-async-metrics"),
+            size: (2 * vec4).max(32),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
 
-        // WGSL has no imports: assemble the one module from the concern files. `common` declares
-        // Params/bindings + shared helpers; `transfers` adds the APIC water passes; `pressure`
-        // adds the U3 incompressibility family (bindings 9–16); `surface` adds the U4 flood
-        // fill + constraint bubble (binding 17); `coupling` adds the U6 solid-mass P2G + drag
-        // fold (bindings 19–20); `plasticity` adds the U5 dynamic-solid family (bindings
-        // 22–24; grid_sm at 21 lives in common so grid_clear can zero it).
         let shader_src = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
             include_str!("common.wgsl"),
             include_str!("transfers.wgsl"),
             include_str!("pressure.wgsl"),
             include_str!("surface.wgsl"),
             include_str!("coupling.wgsl"),
             include_str!("plasticity.wgsl"),
+            include_str!("chemistry.wgsl"),
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("twofield"),
@@ -1887,9 +2465,15 @@ impl Solver for TwofieldSolver {
                 cache: None,
             })
         };
-        // Per-pipeline bind groups providing exactly the bindings each entry point uses
-        // (auto layout drops declared-but-unused globals; binding indices stay global).
+        // Per-pipeline bind groups providing exactly the bindings each entry point uses.
+        // Uniform bindings are 0 (params) and 28 (chem_params); every other binding is a storage
+        // buffer and MUST stay <= MAX_STORAGE_BUFFERS_PER_ENTRY_POINT (8 <= WebGPU 9 limit).
         let bg = |pipe: &wgpu::ComputePipeline, entries: &[(u32, &wgpu::Buffer)]| {
+            let storage_count = entries.iter().filter(|(b, _)| *b != 0 && *b != 28).count() as u32;
+            assert!(
+                storage_count <= MAX_STORAGE_BUFFERS_PER_ENTRY_POINT,
+                "pipeline exceeds WebGPU storage-buffer cap: {storage_count} > {MAX_STORAGE_BUFFERS_PER_ENTRY_POINT}"
+            );
             let layout = pipe.get_bind_group_layout(0);
             let e: Vec<wgpu::BindGroupEntry> = entries
                 .iter()
@@ -1911,10 +2495,13 @@ impl Solver for TwofieldSolver {
                 &[
                     (0, &params_buf),
                     (6, &grid_fp),
+                    (9, &nm),
                     (18, &cell_cnt),
                     (19, &grid_sfp),
+                    (20, &react_buf),
                     (21, &grid_sm),
                     (25, &grid_moist),
+                    (29, &tile_args),
                 ],
             );
             let p2g = make("p2g_water");
@@ -1929,10 +2516,13 @@ impl Solver for TwofieldSolver {
                     (18, &cell_cnt),
                 ],
             );
-            // U6 coupling family (coupling.wgsl).
             let p2g_solid = make("p2g_solid");
             let p2g_solid_bind = bg(&p2g_solid, &[(0, &params_buf), (1, &pos), (19, &grid_sfp)]);
-            // U5 plasticity family (plasticity.wgsl).
+            let solid_grid_clear = make("solid_grid_clear");
+            let solid_grid_clear_bind = bg(
+                &solid_grid_clear,
+                &[(0, &params_buf), (19, &grid_sfp), (21, &grid_sm)],
+            );
             let p2g_solid_dyn = make("p2g_solid_dyn");
             let p2g_solid_dyn_bind = bg(
                 &p2g_solid_dyn,
@@ -1944,6 +2534,7 @@ impl Solver for TwofieldSolver {
                     (19, &grid_sfp),
                     (21, &grid_sm),
                     (24, &sstate),
+                    (32, &grid_chem_fp),
                 ],
             );
             let solid_update = make("solid_update");
@@ -1954,6 +2545,39 @@ impl Solver for TwofieldSolver {
                     (8, &solids_buf),
                     (19, &grid_sfp),
                     (21, &grid_sm),
+                    (22, &grid_svel),
+                ],
+            );
+            let solid_update_coupled = make("solid_update_coupled");
+            let solid_update_coupled_bind = bg(
+                &solid_update_coupled,
+                &[
+                    (0, &params_buf),
+                    (8, &solids_buf),
+                    (19, &grid_sfp),
+                    (21, &grid_sm),
+                    (22, &grid_svel),
+                    (32, &grid_chem_fp),
+                    (33, &grid_chem),
+                ],
+            );
+            let solid_apply_react_first = make("solid_apply_react_first");
+            let solid_apply_react_first_bind = bg(
+                &solid_apply_react_first,
+                &[
+                    (0, &params_buf),
+                    (8, &solids_buf),
+                    (22, &grid_svel),
+                    (33, &grid_chem),
+                ],
+            );
+            let solid_apply_react = make("solid_apply_react");
+            let solid_apply_react_bind = bg(
+                &solid_apply_react,
+                &[
+                    (0, &params_buf),
+                    (8, &solids_buf),
+                    (20, &react_buf),
                     (22, &grid_svel),
                 ],
             );
@@ -1971,47 +2595,53 @@ impl Solver for TwofieldSolver {
                     (24, &sstate),
                 ],
             );
-            // Seam-blend reaction hook (U3): pipeline built up front with the DUMMY ledger +
-            // idle uniform created alongside grid_sm; `attach_seam_reaction` rebinds the real
-            // buffer and arms the dry-branch dispatch. Unarmed twofield never dispatches it.
-            let seam_inject = make("seam_inject");
-            let seam_inject_bind = bg(
-                &seam_inject,
-                &[
-                    (0, &params_buf),
-                    (21, &grid_sm),
-                    (28, &seam_dummy),
-                    (29, &seam_uni_buf),
-                ],
-            );
             let drag_fold = make("drag_fold");
-            let drag_fold_bind = bg(
-                &drag_fold,
-                &[
-                    (0, &params_buf),
-                    (7, &grid_vel),
-                    (8, &solids_buf),
-                    (19, &grid_sfp),
-                    (20, &react_buf),
-                ],
-            );
-            // U9 absorption family (coupling.wgsl). p2g_moisture scatters S/D; g2p_absorb gathers
-            // the drain/fill fractions and updates pos.w (water f_w / grain V_abs) + chem.x (the
-            // bloom clock).
+            let df_bg = |gf: &wgpu::Buffer| {
+                bg(
+                    &drag_fold,
+                    &[
+                        (0, &params_buf),
+                        (7, &grid_vel),
+                        (8, &solids_buf),
+                        (19, &grid_sfp),
+                        (20, &react_buf),
+                        (22, &grid_svel),
+                        (28, &chem_params_buf),
+                        (34, gf),
+                        (36, &active_tiles),
+                    ],
+                )
+            };
+            let drag_fold_binds = [df_bg(&grid_gas_fines_a), df_bg(&grid_gas_fines_b)];
             let p2g_moisture = make("p2g_moisture");
             let p2g_moisture_bind = bg(
                 &p2g_moisture,
-                &[(0, &params_buf), (1, &pos), (4, &chem), (25, &grid_moist)],
+                &[
+                    (0, &params_buf),
+                    (1, &pos),
+                    (25, &grid_moist),
+                    (31, &grain_aux),
+                ],
             );
             let g2p_absorb = make("g2p_absorb");
             let g2p_absorb_bind = bg(
                 &g2p_absorb,
-                &[(0, &params_buf), (1, &pos), (4, &chem), (25, &grid_moist)],
+                &[
+                    (0, &params_buf),
+                    (1, &pos),
+                    (25, &grid_moist),
+                    (31, &grain_aux),
+                ],
             );
             let grid_update = make("grid_update");
             let grid_update_bind = bg(
                 &grid_update,
-                &[(0, &params_buf), (6, &grid_fp), (7, &grid_vel)],
+                &[
+                    (0, &params_buf),
+                    (6, &grid_fp),
+                    (7, &grid_vel),
+                    (30, &grid_vel_old),
+                ],
             );
             let g2p = make("g2p_water");
             let g2p_bind = bg(
@@ -2023,9 +2653,32 @@ impl Solver for TwofieldSolver {
                     (5, &cmat),
                     (7, &grid_vel),
                     (8, &solids_buf),
+                    (30, &grid_vel_old),
                 ],
             );
-            // --- U3 pressure family (bindings per pass derived in the budget comment) ---
+            // --- 4×4×4 active-tile census ---
+            let node_tile_census = make("node_tile_census");
+            let node_tile_census_bind = bg(
+                &node_tile_census,
+                &[
+                    (0, &params_buf),
+                    (7, &grid_vel),
+                    (19, &grid_sfp),
+                    (29, &tile_args),
+                    (36, &active_tiles),
+                ],
+            );
+            let cell_tile_census = make("cell_tile_census");
+            let cell_tile_census_bind = bg(
+                &cell_tile_census,
+                &[
+                    (0, &params_buf),
+                    (10, &cell_meta),
+                    (29, &tile_args),
+                    (36, &active_tiles),
+                ],
+            );
+            // --- U3 pressure family ---
             let node_setup = make("node_setup");
             let node_setup_bind = bg(
                 &node_setup,
@@ -2036,6 +2689,8 @@ impl Solver for TwofieldSolver {
                     (9, &nm),
                     (19, &grid_sfp),
                     (20, &react_buf),
+                    (22, &grid_svel),
+                    (36, &active_tiles),
                 ],
             );
             let cell_classify = make("cell_classify");
@@ -2050,6 +2705,7 @@ impl Solver for TwofieldSolver {
                     (11, &pf_a),
                     (12, &pf_b),
                     (18, &cell_cnt),
+                    (22, &grid_svel),
                 ],
             );
             let coarse_node_setup = make("coarse_node_setup");
@@ -2098,15 +2754,25 @@ impl Solver for TwofieldSolver {
             let residual_binds = [
                 bg(
                     &residual,
-                    &[(0, &params_buf), (9, &nm), (10, &cell_meta), (11, &pf_a)],
+                    &[
+                        (0, &params_buf),
+                        (9, &nm),
+                        (10, &cell_meta),
+                        (11, &pf_a),
+                        (36, &active_tiles),
+                    ],
                 ),
                 bg(
                     &residual,
-                    &[(0, &params_buf), (9, &nm), (10, &cell_meta), (11, &pf_b)],
+                    &[
+                        (0, &params_buf),
+                        (9, &nm),
+                        (10, &cell_meta),
+                        (11, &pf_b),
+                        (36, &active_tiles),
+                    ],
                 ),
             ];
-            // prolong_add reads the current pressure (11) + the coarse final-parity buffer
-            // (15) and writes the corrected pressure (12) — variants [p parity][pc parity].
             let prolong_add = make("prolong_add");
             let pa = |src: &wgpu::Buffer, dst: &wgpu::Buffer, pc: &wgpu::Buffer| {
                 bg(
@@ -2119,6 +2785,7 @@ impl Solver for TwofieldSolver {
                         (11, src),
                         (12, dst),
                         (17, &bubble),
+                        (36, &active_tiles),
                     ],
                 )
             };
@@ -2137,6 +2804,7 @@ impl Solver for TwofieldSolver {
                         (11, &pf_a),
                         (12, &pf_b),
                         (17, &bubble),
+                        (36, &active_tiles),
                     ],
                 ),
                 bg(
@@ -2148,10 +2816,10 @@ impl Solver for TwofieldSolver {
                         (11, &pf_b),
                         (12, &pf_a),
                         (17, &bubble),
+                        (36, &active_tiles),
                     ],
                 ),
             ];
-            // Project consumes the fine final-parity buffer (index = fine_sweeps % 2).
             let project = make("project");
             let project_binds = [
                 bg(
@@ -2164,10 +2832,8 @@ impl Solver for TwofieldSolver {
                         (11, &pf_a),
                         (19, &grid_sfp),
                         (20, &react_buf),
-                        // U7: the solid velocity field — project applies the pore-pressure
-                        // buoyancy Δv_s = −(Δt/ρ_s)∇p to it (dynamic mode only; auto-layout
-                        // drops it in frozen mode where the branch is never taken).
                         (22, &grid_svel),
+                        (36, &active_tiles),
                     ],
                 ),
                 bg(
@@ -2181,13 +2847,12 @@ impl Solver for TwofieldSolver {
                         (19, &grid_sfp),
                         (20, &react_buf),
                         (22, &grid_svel),
+                        (36, &active_tiles),
                     ],
                 ),
             ];
-            // --- U4 surface family --------------------------------------------------------
+            // --- U4 hierarchical surface family ---
             let flood_init = make("flood_init");
-            // binding 17 (bubble): flood_init now zeroes the U8 pocket-present early-out flag
-            // (bubble[2]) at c == 0, so the surface family's first pass owns the reset.
             let flood_init_bind = bg(
                 &flood_init,
                 &[
@@ -2211,8 +2876,27 @@ impl Solver for TwofieldSolver {
                     &[(0, &params_buf), (10, &cell_meta), (11, &pf_b), (12, &pf_a)],
                 ),
             ];
-            // pocket_mark reads the final labels from pf_a (the flood sweep count is even) and
-            // re-zeroes both pressure slots for the solve.
+            let flood_coarse_init = make("flood_coarse_init");
+            let flood_coarse_init_bind = bg(
+                &flood_coarse_init,
+                &[(0, &params_buf), (10, &cell_meta), (11, &pf_a), (16, &pc_a)],
+            );
+            let flood_coarse_sweep = make("flood_coarse_sweep");
+            let flood_coarse_sweep_binds = [
+                bg(
+                    &flood_coarse_sweep,
+                    &[(0, &params_buf), (15, &pc_a), (16, &pc_b)],
+                ),
+                bg(
+                    &flood_coarse_sweep,
+                    &[(0, &params_buf), (15, &pc_b), (16, &pc_a)],
+                ),
+            ];
+            let flood_prolong = make("flood_prolong");
+            let flood_prolong_bind = bg(
+                &flood_prolong,
+                &[(0, &params_buf), (10, &cell_meta), (11, &pf_a), (15, &pc_a)],
+            );
             let pocket_mark = make("pocket_mark");
             let pocket_mark_bind = bg(
                 &pocket_mark,
@@ -2258,10 +2942,109 @@ impl Solver for TwofieldSolver {
                 )
             };
             let bubble_coarse_binds = [bc(&pc_a), bc(&pc_b)];
+            // --- Brew chemistry / thermal / CO₂ bloom / fines family ---
+            let chem_clear = make("chem_clear");
+            let chem_clear_bind = bg(
+                &chem_clear,
+                &[(0, &params_buf), (25, &grid_moist), (32, &grid_chem_fp)],
+            );
+            let chem_p2g = make("chem_p2g");
+            let chem_p2g_bind = bg(
+                &chem_p2g,
+                &[
+                    (0, &params_buf),
+                    (1, &pos),
+                    (4, &chem),
+                    (25, &grid_moist),
+                    (28, &chem_params_buf),
+                    (31, &grain_aux),
+                    (32, &grid_chem_fp),
+                ],
+            );
+            let chem_grid_solve = make("chem_grid_solve");
+            let cgs = |gf: &wgpu::Buffer| {
+                bg(
+                    &chem_grid_solve,
+                    &[
+                        (0, &params_buf),
+                        (7, &grid_vel),
+                        (9, &nm),
+                        (19, &grid_sfp),
+                        (22, &grid_svel),
+                        (25, &grid_moist),
+                        (28, &chem_params_buf),
+                        (32, &grid_chem_fp),
+                        (33, &grid_chem),
+                        (34, gf),
+                    ],
+                )
+            };
+            let chem_grid_solve_binds = [cgs(&grid_gas_fines_a), cgs(&grid_gas_fines_b)];
+            let chem_grain_step = make("chem_grain_step");
+            let cgst = |gf: &wgpu::Buffer| {
+                bg(
+                    &chem_grain_step,
+                    &[
+                        (0, &params_buf),
+                        (1, &pos),
+                        (2, &vel),
+                        (4, &chem),
+                        (7, &grid_vel),
+                        (28, &chem_params_buf),
+                        (31, &grain_aux),
+                        (32, &grid_chem_fp),
+                        (33, &grid_chem),
+                        (34, gf),
+                    ],
+                )
+            };
+            let chem_grain_step_binds = [cgst(&grid_gas_fines_a), cgst(&grid_gas_fines_b)];
+            let chem_water_gather = make("chem_water_gather");
+            let cwg = |gf: &wgpu::Buffer| {
+                bg(
+                    &chem_water_gather,
+                    &[
+                        (0, &params_buf),
+                        (1, &pos),
+                        (4, &chem),
+                        (7, &grid_vel),
+                        (28, &chem_params_buf),
+                        (32, &grid_chem_fp),
+                        (33, &grid_chem),
+                        (34, gf),
+                    ],
+                )
+            };
+            let chem_water_gather_binds = [cwg(&grid_gas_fines_a), cwg(&grid_gas_fines_b)];
+            let gas_advect_vent = make("gas_advect_vent");
+            let gav = |src: &wgpu::Buffer, dst: &wgpu::Buffer| {
+                bg(
+                    &gas_advect_vent,
+                    &[
+                        (0, &params_buf),
+                        (7, &grid_vel),
+                        (9, &nm),
+                        (19, &grid_sfp),
+                        (32, &grid_chem_fp),
+                        (34, src),
+                        (35, dst),
+                    ],
+                )
+            };
+            let gas_advect_vent_binds = [
+                gav(&grid_gas_fines_a, &grid_gas_fines_b),
+                gav(&grid_gas_fines_b, &grid_gas_fines_a),
+            ];
             let dbg_div = make("dbg_div");
             let dbg_div_bind = bg(
                 &dbg_div,
-                &[(0, &params_buf), (7, &grid_vel), (9, &nm), (10, &cell_meta)],
+                &[
+                    (0, &params_buf),
+                    (7, &grid_vel),
+                    (9, &nm),
+                    (10, &cell_meta),
+                    (22, &grid_svel),
+                ],
             );
             let dbg_grad = make("dbg_grad");
             let dbg_grad_bind = bg(
@@ -2277,15 +3060,20 @@ impl Solver for TwofieldSolver {
                 grid_clear: (grid_clear, grid_clear_bind),
                 p2g_water: (p2g, p2g_bind),
                 p2g_solid: (p2g_solid, p2g_solid_bind),
-                drag_fold: (drag_fold, drag_fold_bind),
+                drag_fold: (drag_fold, drag_fold_binds),
                 p2g_moisture: (p2g_moisture, p2g_moisture_bind),
                 g2p_absorb: (g2p_absorb, g2p_absorb_bind),
+                solid_grid_clear: (solid_grid_clear, solid_grid_clear_bind),
                 p2g_solid_dyn: (p2g_solid_dyn, p2g_solid_dyn_bind),
                 solid_update: (solid_update, solid_update_bind),
-                seam_inject: (seam_inject, seam_inject_bind),
+                solid_update_coupled: (solid_update_coupled, solid_update_coupled_bind),
+                solid_apply_react_first: (solid_apply_react_first, solid_apply_react_first_bind),
+                solid_apply_react: (solid_apply_react, solid_apply_react_bind),
                 g2p_solid: (g2p_solid, g2p_solid_bind),
                 grid_update: (grid_update, grid_update_bind),
                 g2p_water: (g2p, g2p_bind),
+                node_tile_census: (node_tile_census, node_tile_census_bind),
+                cell_tile_census: (cell_tile_census, cell_tile_census_bind),
                 node_setup: (node_setup, node_setup_bind),
                 cell_classify: (cell_classify, cell_classify_bind),
                 residual: (residual, residual_binds),
@@ -2297,17 +3085,26 @@ impl Solver for TwofieldSolver {
                 project: (project, project_binds),
                 flood_init: (flood_init, flood_init_bind),
                 flood_sweep: (flood_sweep, flood_sweep_binds),
+                flood_coarse_init: (flood_coarse_init, flood_coarse_init_bind),
+                flood_coarse_sweep: (flood_coarse_sweep, flood_coarse_sweep_binds),
+                flood_prolong: (flood_prolong, flood_prolong_bind),
                 pocket_mark: (pocket_mark, pocket_mark_bind),
                 bubble_fine: (bubble_fine, bubble_fine_binds),
                 bubble_coarse: (bubble_coarse, bubble_coarse_binds),
+                chem_clear: (chem_clear, chem_clear_bind),
+                chem_p2g: (chem_p2g, chem_p2g_bind),
+                chem_grid_solve: (chem_grid_solve, chem_grid_solve_binds),
+                chem_grain_step: (chem_grain_step, chem_grain_step_binds),
+                chem_water_gather: (chem_water_gather, chem_water_gather_binds),
+                gas_advect_vent: (gas_advect_vent, gas_advect_vent_binds),
                 dbg_div: (dbg_div, dbg_div_bind),
                 dbg_grad: (dbg_grad, dbg_grad_bind),
             }
         };
 
         let ts = if gpu.timestamps_supported {
-            // 71 passes per frame at the U6 defaults (2 queries each); headroom for U5+.
-            let capacity = 192u32;
+            // 4096 queries (= 2048 timestamped passes) so even 43-substep V60 frames never truncate.
+            let capacity = 4096u32;
             let qset = device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("twofield-timestamps"),
                 ty: wgpu::QueryType::Timestamp,
@@ -2338,6 +3135,11 @@ impl Solver for TwofieldSolver {
             None
         };
 
+        let cup_apex_y = scene.solids.iter().find_map(|s| match s.kind {
+            crate::utils::sdf::SolidKind::Cone { apex_y, .. } => Some(apex_y),
+            _ => None,
+        });
+
         Self {
             device,
             queue,
@@ -2347,6 +3149,8 @@ impl Solver for TwofieldSolver {
             solid_count,
             num_nodes,
             num_cells,
+            num_cell_tiles,
+            num_node_tiles,
             inflow: Inflow {
                 nozzle_radius: cfg.nozzle_radius,
                 discharge_coeff: cfg.discharge_coeff,
@@ -2362,57 +3166,68 @@ impl Solver for TwofieldSolver {
             coarse_ratio: COARSE_RATIO_DEFAULT,
             coarse_sweeps: COARSE_SWEEPS_DEFAULT,
             fine_sweeps: FINE_SWEEPS_DEFAULT,
-            flood_sweeps: flood_sweeps_for(dims),
+            coarse_flood_sweeps: coarse_flood_sweeps_for(dims, COARSE_RATIO_DEFAULT),
             params_buf,
             pos,
             vel,
             phase,
             chem,
+            grain_aux,
             cmat,
             grid_fp,
             grid_vel,
+            grid_svel,
             grid_sfp,
             react: react_buf,
-            grid_sm,
-            seam_uni_buf,
-            seam_armed: false,
+            grid_gas_fines_a,
+            grid_gas_fines_b,
+            gas_parity: 0,
+            tile_args,
             fmat,
             sstate,
             solid_dynamic: cfg.solid_dynamics,
             absorb_on: cfg.tf_absorb_rate > 0.0,
+            brew_on,
+            degas_on,
+            fines_on,
             nm,
             cell_meta,
             pf_a,
             pf_b,
             bubble,
             readback,
+            async_metrics_buf,
+            async_metrics_state: Arc::new(AtomicU8::new(ASYNC_IDLE)),
+            async_metrics_gen: 0,
+            async_metrics_water: water_count,
+            reset_gen: 0,
+            frame_index: 0,
             pipelines,
             ts,
             dispatches: 0,
             cached_passes: Vec::new(),
             sim_time: 0.0,
-            // Bed surface = top of the seeded grain regions (the pond/free-water boundary the
-            // drawdown metric keys on). No grain region ⇒ box floor (water-only: never ponds
-            // on a bed, so drawdown stays 0).
             bed_top_seed: scene
                 .regions
                 .iter()
                 .filter(|r| matches!(r.species, Species::Grain))
                 .map(|r| r.max[1])
                 .fold(scene.box_min[1], f32::max),
+            cup_apex_y,
+            initial_solute_total,
+            dry_dose_mass,
+            v_pore,
             pond_peak: 0,
             cached_diag: TwofieldDiagnostics::default(),
             initial_positions: positions,
             initial_phases: phases,
+            initial_chem,
+            initial_grain_aux,
             initial_water: water_seed,
         }
     }
 
     fn reset(&mut self, _scene: &Scene) {
-        // Exact, deterministic re-seed: positions + phase tags back to the seed (pool-padded
-        // layout — pour-activated slots return to the parked dormant state); velocities, chem
-        // lanes, and APIC C matrices re-zeroed; the emitter restarts from t = 0. (The grid is
-        // cleared at the start of every frame, so it needs no reset.)
         if !self.initial_positions.is_empty() {
             self.queue
                 .write_buffer(&self.pos, 0, bytemuck::cast_slice(&self.initial_positions));
@@ -2422,13 +3237,12 @@ impl Solver for TwofieldSolver {
             self.queue
                 .write_buffer(&self.vel, 0, bytemuck::cast_slice(&zeros));
             self.queue
-                .write_buffer(&self.chem, 0, bytemuck::cast_slice(&zeros));
+                .write_buffer(&self.chem, 0, bytemuck::cast_slice(&self.initial_chem));
             let czeros = vec![[0.0f32; 4]; 3 * self.initial_positions.len()];
             self.queue
                 .write_buffer(&self.cmat, 0, bytemuck::cast_slice(&czeros));
         }
         if self.solid_count > 0 {
-            // U5 constitutive state back to the seed: F = I, τ = 0, p_c = PC0, compaction 0.
             self.queue.write_buffer(
                 &self.fmat,
                 0,
@@ -2439,7 +3253,18 @@ impl Solver for TwofieldSolver {
                 0,
                 bytemuck::cast_slice(&fresh_sstate(self.solid_count)),
             );
+            self.queue.write_buffer(
+                &self.grain_aux,
+                0,
+                bytemuck::cast_slice(&self.initial_grain_aux),
+            );
         }
+        let gzeros = vec![[0.0f32; 4]; self.num_nodes.max(1) as usize];
+        self.queue
+            .write_buffer(&self.grid_gas_fines_a, 0, bytemuck::cast_slice(&gzeros));
+        self.queue
+            .write_buffer(&self.grid_gas_fines_b, 0, bytemuck::cast_slice(&gzeros));
+        self.gas_parity = 0;
         self.water_count = self.initial_water;
         self.params.water_count = self.initial_water;
         self.inflow.accumulator = 0.0;
@@ -2451,21 +3276,20 @@ impl Solver for TwofieldSolver {
         self.dispatches = 0;
         self.sim_time = 0.0;
         self.pond_peak = 0;
+        self.frame_index = 0;
+        self.reset_gen = self.reset_gen.wrapping_add(1);
         self.cached_diag = TwofieldDiagnostics::default();
     }
 
     fn step(&mut self, dt: f32, input: &EmissionInput) {
+        // Harvest any completed async metric readback without blocking.
+        self.poll_async_metrics();
+
         // Pour emission first (grows water_count for this frame); no-op when not pouring.
         self.emit(input, dt);
         self.sim_time += dt;
+        self.frame_index = self.frame_index.wrapping_add(1);
         debug_assert!(self.water_count <= self.water_capacity);
-        // U5 dynamic mode substeps the frame pipeline at dt/n: the explicit elastic
-        // solid needs the sound-speed CFL (plasticity::solid_substeps), and params.dt is one
-        // uniform shared by every pass in the frame, so the substep applies uniformly (a
-        // split water/solid cadence is a U7 decision). With ZERO live water the substepped
-        // pipeline is just the four solid passes (U5_DRY_DISPATCHES below). Frozen mode
-        // stays at exactly one substep — all U6-mode suites are untouched. The budget gate
-        // in tests/twofield_bed.rs pins the recorded dispatch growth.
         let substeps = if self.solid_dynamic {
             let h = self.params.grid_origin[3];
             let d = self.params.coupling[0];
@@ -2474,7 +3298,21 @@ impl Solver for TwofieldSolver {
         } else {
             1
         };
-        self.params.dt = dt / substeps as f32;
+        let dry_dynamic = self.solid_dynamic && self.water_count == 0;
+        let (water_substeps, solid_per_water) = if self.solid_dynamic && !dry_dynamic {
+            dynamic_substep_split(substeps)
+        } else {
+            (1, 1)
+        };
+        let dt_w = dt / water_substeps as f32;
+        let dt_solid = if dry_dynamic {
+            dt / substeps as f32
+        } else {
+            dt_w / solid_per_water as f32
+        };
+        self.params.dt = if dry_dynamic { dt_solid } else { dt_w };
+        self.params.box_min[3] = dt_solid;
+        self.params.gravity[3] = dt; // full frame dt for once-per-frame chemistry
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.params));
 
@@ -2483,37 +3321,27 @@ impl Solver for TwofieldSolver {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("twofield-frame"),
             });
-        // One recorder for the whole frame. With timestamps (native profiling) it records
-        // per-pass timestamped passes for substep 0, then batches the rest; without timestamps
-        // (web / no TIMESTAMP_QUERY) the whole frame collapses into ONE compute pass — Dawn
-        // inserts the storage-buffer barriers between dependent dispatches automatically, so the
-        // result is identical (proven by tests/batch_pass_equivalence.rs). Only the per-pass
-        // begin/end CPU overhead is dropped.
-        let sink = self.ts.as_ref().map(|t| TimestampSink {
-            qset: &t.qset,
-            capacity: t.capacity,
-        });
-        let mut rec = PassRecorder::new(sink);
+        let sink = self.ts.as_ref().map(|t| (&t.qset, t.capacity));
+        let mut rec = FrameRecorder::new(sink);
 
-        // The U2 transfer pipeline + U3 pressure stack, one substep per frame. Passes dispatch
-        // at least one workgroup so the dispatch/profiling path is real even on an empty scene
-        // (threads early-out on the live-set / mask guards — over-dispatch + early-out, never
-        // indirect dispatch, R8).
         let node_groups = groups(self.num_nodes).max(1);
         let water_groups = groups(self.water_count).max(1);
         let solid_groups = groups(self.solid_count).max(1);
-        // U9 absorption passes cover the full particle layout (water prefix + solid suffix);
-        // dormant pool slots early-out on the range guards.
         let part_groups = groups(self.params.particle_count).max(1);
         let cell_groups = groups(self.num_cells).max(1);
+        let flood_groups = flood_tile_groups([
+            self.params.grid_dims[0],
+            self.params.grid_dims[1],
+            self.params.grid_dims[2],
+        ]);
         let cd = self.params.coarse_dims;
+        let cflood_groups = coarse_flood_tile_groups([cd[0], cd[1], cd[2]]);
         let ccell_groups = groups(cd[0] * cd[1] * cd[2]).max(1);
         let cnode_groups = groups((cd[0] + 1) * (cd[1] + 1) * (cd[2] + 1)).max(1);
 
-        // Dry dynamic mode (U5_DRY_DISPATCHES): no live water → only the solid passes run.
-        let dry_dynamic = self.solid_dynamic && self.water_count == 0;
+        // Dry dynamic mode (U5_DRY_DISPATCHES = 4): no live water → only the solid passes run.
         if dry_dynamic {
-            let mut seq: Vec<(&str, &wgpu::ComputePipeline, &wgpu::BindGroup, u32)> = vec![
+            let seq: [(&str, &wgpu::ComputePipeline, &wgpu::BindGroup, u32); 4] = [
                 (
                     "grid_clear",
                     &self.pipelines.grid_clear.0,
@@ -2539,32 +3367,7 @@ impl Solver for TwofieldSolver {
                     solid_groups,
                 ),
             ];
-            // Seam hook (U3): dispatched AFTER grid_clear (which zeroes grid_sm every
-            // substep) + p2g_solid_dyn and BEFORE solid_update — the placement is pinned by
-            // review r1.3 and the dispatch-formula gate (4 → 5 dry passes/substep armed).
-            // The per-frame uniform carries (FP_SCALE / SEAM_IMPULSE_SCALE) / substeps so one
-            // full ledger lands per frame.
-            if self.seam_armed {
-                let scale = ((FP_SCALE / crate::solvers::pbmpm::SEAM_IMPULSE_SCALE as f64)
-                    / substeps as f64) as f32;
-                self.queue.write_buffer(
-                    &self.seam_uni_buf,
-                    0,
-                    bytemuck::cast_slice(&[scale, 0.0, 0.0, 0.0]),
-                );
-                seq.insert(
-                    2,
-                    (
-                        "seam_inject",
-                        &self.pipelines.seam_inject.0,
-                        &self.pipelines.seam_inject.1,
-                        node_groups,
-                    ),
-                );
-            }
             for ss in 0..substeps {
-                // Timestamp substep 0 only (fixed query-set capacity; the perf test reads ONE
-                // substep's sum). Remaining substeps batch into one pass.
                 if ss == 1 {
                     rec.disable_timestamps();
                 }
@@ -2588,229 +3391,412 @@ impl Solver for TwofieldSolver {
             return;
         }
 
-        // (label, pipeline, bind group, workgroups) — pressure order per pressure.wgsl header:
-        // node_setup → cell_classify → pre-smooth → residual → coarse correction →
-        // prolong_add → post-smooth → project. `par` tracks which ping-pong buffer holds the
-        // current pressure (0 = pf_a); sweeps and prolong_add flip it.
         let (pre, post) = self.smooth_split();
-        let mut par = 0usize;
-        let mut seq: Vec<(&str, &wgpu::ComputePipeline, &wgpu::BindGroup, u32)> = vec![(
-            "grid_clear",
-            &self.pipelines.grid_clear.0,
-            &self.pipelines.grid_clear.1,
-            node_groups,
-        )];
-        // U9 moisture phase-change absorption (KTD-4c), only when on. Runs BEFORE the field
-        // P2Gs so they scatter the updated f_w mass / swollen V_abs: p2g_moisture scatters the
-        // node supply/demand (S/D) at the start-of-frame positions, g2p_absorb gathers the
-        // drain/fill fractions at the SAME positions (the transfer is a position-static phase
-        // change — water-loss == grain-gain exactly per node).
-        if self.absorb_on {
-            seq.push((
-                "p2g_moisture",
-                &self.pipelines.p2g_moisture.0,
-                &self.pipelines.p2g_moisture.1,
-                part_groups,
-            ));
-            seq.push((
-                "g2p_absorb",
-                &self.pipelines.g2p_absorb.0,
-                &self.pipelines.g2p_absorb.1,
-                part_groups,
-            ));
-        }
-        seq.extend([
-            (
-                "p2g_water",
+        let chem_active = self.brew_on || self.fines_on;
+        debug_assert!(self.coarse_flood_sweeps.is_multiple_of(2));
+
+        for ws in 0..water_substeps {
+            let gp = self.gas_parity;
+            let mut par = 0usize;
+
+            rec.dispatch(
+                &mut enc,
+                &self.pipelines.grid_clear.0,
+                &self.pipelines.grid_clear.1,
+                "grid_clear",
+                node_groups,
+            );
+            if self.absorb_on {
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.p2g_moisture.0,
+                    &self.pipelines.p2g_moisture.1,
+                    "p2g_moisture",
+                    part_groups,
+                );
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.g2p_absorb.0,
+                    &self.pipelines.g2p_absorb.1,
+                    "g2p_absorb",
+                    part_groups,
+                );
+            }
+            rec.dispatch(
+                &mut enc,
                 &self.pipelines.p2g_water.0,
                 &self.pipelines.p2g_water.1,
+                "p2g_water",
                 water_groups,
-            ),
-            // U5: in dynamic mode `p2g_solid_dyn` (momentum + APIC + fused stress force)
-            // replaces the frozen thin volume scatter one-for-one.
-            (
-                if self.solid_dynamic {
-                    "p2g_solid_dyn"
-                } else {
-                    "p2g_solid"
-                },
-                if self.solid_dynamic {
-                    &self.pipelines.p2g_solid_dyn.0
-                } else {
-                    &self.pipelines.p2g_solid.0
-                },
-                if self.solid_dynamic {
-                    &self.pipelines.p2g_solid_dyn.1
-                } else {
-                    &self.pipelines.p2g_solid.1
-                },
-                solid_groups,
-            ),
-            (
-                "grid_update",
+            );
+            if self.solid_dynamic {
+                if solid_per_water > 1 {
+                    rec.dispatch(
+                        &mut enc,
+                        &self.pipelines.chem_clear.0,
+                        &self.pipelines.chem_clear.1,
+                        "chem_clear",
+                        node_groups,
+                    );
+                }
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.p2g_solid_dyn.0,
+                    &self.pipelines.p2g_solid_dyn.1,
+                    "p2g_solid_dyn",
+                    solid_groups,
+                );
+            } else {
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.p2g_solid.0,
+                    &self.pipelines.p2g_solid.1,
+                    "p2g_solid",
+                    solid_groups,
+                );
+            }
+            rec.dispatch(
+                &mut enc,
                 &self.pipelines.grid_update.0,
                 &self.pipelines.grid_update.1,
+                "grid_update",
                 node_groups,
-            ),
-            // U6: grid forces + drag fold + BCs (coupling.wgsl) — the HTD order
-            // P2G(both) → grid forces → drag fold → projection → G2P.
-            (
-                "drag_fold",
+            );
+            if self.solid_dynamic {
+                if solid_per_water > 1 {
+                    rec.dispatch(
+                        &mut enc,
+                        &self.pipelines.solid_update_coupled.0,
+                        &self.pipelines.solid_update_coupled.1,
+                        "solid_update",
+                        node_groups,
+                    );
+                } else {
+                    rec.dispatch(
+                        &mut enc,
+                        &self.pipelines.solid_update.0,
+                        &self.pipelines.solid_update.1,
+                        "solid_update",
+                        node_groups,
+                    );
+                }
+            }
+            // Active 4×4×4 node-tile census -> indirect dispatch for drag_fold, node_setup, project.
+            rec.dispatch(
+                &mut enc,
+                &self.pipelines.node_tile_census.0,
+                &self.pipelines.node_tile_census.1,
+                "node_tile_census",
+                self.num_node_tiles.max(1),
+            );
+            rec.dispatch_indirect(
+                &mut enc,
                 &self.pipelines.drag_fold.0,
-                &self.pipelines.drag_fold.1,
-                node_groups,
-            ),
-            (
-                "node_setup",
+                &self.pipelines.drag_fold.1[gp],
+                "drag_fold",
+                &self.tile_args,
+                16,
+            );
+            rec.dispatch_indirect(
+                &mut enc,
                 &self.pipelines.node_setup.0,
                 &self.pipelines.node_setup.1,
-                node_groups,
-            ),
-            (
-                "cell_classify",
+                "node_setup",
+                &self.tile_args,
+                16,
+            );
+            rec.dispatch(
+                &mut enc,
                 &self.pipelines.cell_classify.0,
                 &self.pipelines.cell_classify.1,
+                "cell_classify",
                 cell_groups,
-            ),
-        ]);
-        // U5 dynamic skeleton: decode + gravity + over-packing guard + solid BCs, right after
-        // grid_update (its water twin) and before the drag fold. The base offset is 4
-        // (grid_clear, p2g_water, p2g_solid, grid_update) plus the 2 U9 absorption passes when
-        // they precede the field P2Gs (U5 + U9 are independent — frozen vs dynamic skeleton —
-        // but the offset stays correct if a future scene enables both).
-        if self.solid_dynamic {
-            let after_grid_update = 4 + if self.absorb_on { 2 } else { 0 };
-            seq.insert(
-                after_grid_update,
-                (
-                    "solid_update",
-                    &self.pipelines.solid_update.0,
-                    &self.pipelines.solid_update.1,
-                    node_groups,
-                ),
             );
-        }
-        // U4 pocket detection (surface.wgsl): flood the OUTSIDE label through the air cells
-        // (labels ping-pong through the pressure slots, which cell_classify just zeroed and
-        // pocket_mark re-zeroes), then mark the enclosed remainder as the pocket. The sweep
-        // budget is scene-derived (grid Manhattan diameter, `flood_sweeps_for`) and even, so the
-        // final labels land back in pf_a (the pocket_mark binding).
-        debug_assert!(self.flood_sweeps.is_multiple_of(2));
-        seq.push((
-            "flood_init",
-            &self.pipelines.flood_init.0,
-            &self.pipelines.flood_init.1,
-            cell_groups,
-        ));
-        for s in 0..self.flood_sweeps {
-            seq.push((
-                "flood_sweep",
-                &self.pipelines.flood_sweep.0,
-                &self.pipelines.flood_sweep.1[(s % 2) as usize],
+
+            // U4 hierarchical coarse-to-fine flood-fill:
+            // flood_init -> 2 fine pre-sweeps -> flood_coarse_init -> coarse sweeps -> flood_prolong -> 2 fine post-sweeps -> pocket_mark.
+            rec.dispatch(
+                &mut enc,
+                &self.pipelines.flood_init.0,
+                &self.pipelines.flood_init.1,
+                "flood_init",
                 cell_groups,
-            ));
-        }
-        seq.push((
-            "pocket_mark",
-            &self.pipelines.pocket_mark.0,
-            &self.pipelines.pocket_mark.1,
-            cell_groups,
-        ));
-        // Every Jacobi sweep is preceded by the single-workgroup bubble-row solve at its own
-        // level (KTD-6 identical representation): the sweep then writes the fresh multiplier
-        // into the pocket slots while relaxing the fluid rows against the previous one.
-        let push_sweeps = |seq: &mut Vec<_>, n: u32, par: &mut usize| {
-            for _ in 0..n {
-                seq.push((
-                    "bubble_fine",
-                    &self.pipelines.bubble_fine.0,
-                    &self.pipelines.bubble_fine.1[*par],
-                    1,
-                ));
-                seq.push((
-                    "jacobi_fine",
-                    &self.pipelines.jacobi_fine.0,
-                    &self.pipelines.jacobi_fine.1[*par],
-                    cell_groups,
-                ));
-                *par ^= 1;
+            );
+            for s in 0..2u32 {
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.flood_sweep.0,
+                    &self.pipelines.flood_sweep.1[(s % 2) as usize],
+                    "flood_sweep",
+                    flood_groups,
+                );
             }
-        };
-        push_sweeps(&mut seq, pre, &mut par);
-        if self.coarse_sweeps > 0 {
-            seq.push((
-                "residual",
-                &self.pipelines.residual.0,
-                &self.pipelines.residual.1[par],
-                cell_groups,
-            ));
-            seq.push((
-                "coarse_node_setup",
-                &self.pipelines.coarse_node_setup.0,
-                &self.pipelines.coarse_node_setup.1,
-                cnode_groups,
-            ));
-            seq.push((
-                "coarse_cell_setup",
-                &self.pipelines.coarse_cell_setup.0,
-                &self.pipelines.coarse_cell_setup.1,
+            rec.dispatch(
+                &mut enc,
+                &self.pipelines.flood_coarse_init.0,
+                &self.pipelines.flood_coarse_init.1,
+                "flood_coarse_init",
                 ccell_groups,
-            ));
-            for s in 0..self.coarse_sweeps {
-                seq.push((
-                    "bubble_coarse",
-                    &self.pipelines.bubble_coarse.0,
-                    &self.pipelines.bubble_coarse.1[(s % 2) as usize],
-                    1,
-                ));
-                seq.push((
-                    "jacobi_coarse",
-                    &self.pipelines.jacobi_coarse.0,
-                    &self.pipelines.jacobi_coarse.1[(s % 2) as usize],
-                    ccell_groups,
-                ));
+            );
+            for s in 0..self.coarse_flood_sweeps {
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.flood_coarse_sweep.0,
+                    &self.pipelines.flood_coarse_sweep.1[(s % 2) as usize],
+                    "flood_coarse_sweep",
+                    cflood_groups,
+                );
             }
-            let pc_par = (self.coarse_sweeps % 2) as usize;
-            seq.push((
-                "prolong_add",
-                &self.pipelines.prolong_add.0,
-                &self.pipelines.prolong_add.1[par][pc_par],
+            rec.dispatch(
+                &mut enc,
+                &self.pipelines.flood_prolong.0,
+                &self.pipelines.flood_prolong.1,
+                "flood_prolong",
                 cell_groups,
-            ));
-            par ^= 1;
-        }
-        push_sweeps(&mut seq, post, &mut par);
-        debug_assert_eq!(par, self.pressure_parity());
-        seq.push((
-            "project",
-            &self.pipelines.project.0,
-            &self.pipelines.project.1[par],
-            node_groups,
-        ));
-        seq.push((
-            "g2p_water",
-            &self.pipelines.g2p_water.0,
-            &self.pipelines.g2p_water.1,
-            water_groups,
-        ));
-        // U5: solid gather + advection + deformation update + return map (plasticity.wgsl).
-        if self.solid_dynamic {
-            seq.push((
-                "g2p_solid",
-                &self.pipelines.g2p_solid.0,
-                &self.pipelines.g2p_solid.1,
-                solid_groups,
-            ));
-        }
-        for ss in 0..substeps {
-            // Timestamp queries only on the first substep (fixed query-set capacity); the
-            // dispatch counter still counts every substep — the budget is the honest total.
-            // After substep 0 the recorder batches the remaining dispatches into one pass.
-            if ss == 1 {
-                rec.disable_timestamps();
+            );
+            let fine_post_sweeps = fine_post_flood_sweeps_for([
+                self.params.grid_dims[0],
+                self.params.grid_dims[1],
+                self.params.grid_dims[2],
+            ]);
+            for s in 0..fine_post_sweeps {
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.flood_sweep.0,
+                    &self.pipelines.flood_sweep.1[(s % 2) as usize],
+                    "flood_sweep",
+                    flood_groups,
+                );
             }
-            for &(label, pipe, bind, g) in &seq {
-                rec.dispatch(&mut enc, pipe, bind, label, g);
+            rec.dispatch(
+                &mut enc,
+                &self.pipelines.pocket_mark.0,
+                &self.pipelines.pocket_mark.1,
+                "pocket_mark",
+                cell_groups,
+            );
+
+            // Active 4×4×4 cell-tile census -> indirect dispatch for jacobi_fine, residual, prolong_add.
+            rec.dispatch(
+                &mut enc,
+                &self.pipelines.cell_tile_census.0,
+                &self.pipelines.cell_tile_census.1,
+                "cell_tile_census",
+                self.num_cell_tiles.max(1),
+            );
+            for _ in 0..pre {
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.bubble_fine.0,
+                    &self.pipelines.bubble_fine.1[par],
+                    "bubble_fine",
+                    1,
+                );
+                rec.dispatch_indirect(
+                    &mut enc,
+                    &self.pipelines.jacobi_fine.0,
+                    &self.pipelines.jacobi_fine.1[par],
+                    "jacobi_fine",
+                    &self.tile_args,
+                    0,
+                );
+                par ^= 1;
+            }
+            if self.coarse_sweeps > 0 {
+                rec.dispatch_indirect(
+                    &mut enc,
+                    &self.pipelines.residual.0,
+                    &self.pipelines.residual.1[par],
+                    "residual",
+                    &self.tile_args,
+                    0,
+                );
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.coarse_node_setup.0,
+                    &self.pipelines.coarse_node_setup.1,
+                    "coarse_node_setup",
+                    cnode_groups,
+                );
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.coarse_cell_setup.0,
+                    &self.pipelines.coarse_cell_setup.1,
+                    "coarse_cell_setup",
+                    ccell_groups,
+                );
+                for s in 0..self.coarse_sweeps {
+                    rec.dispatch(
+                        &mut enc,
+                        &self.pipelines.bubble_coarse.0,
+                        &self.pipelines.bubble_coarse.1[(s % 2) as usize],
+                        "bubble_coarse",
+                        1,
+                    );
+                    rec.dispatch(
+                        &mut enc,
+                        &self.pipelines.jacobi_coarse.0,
+                        &self.pipelines.jacobi_coarse.1[(s % 2) as usize],
+                        "jacobi_coarse",
+                        ccell_groups,
+                    );
+                }
+                let pc_par = (self.coarse_sweeps % 2) as usize;
+                rec.dispatch_indirect(
+                    &mut enc,
+                    &self.pipelines.prolong_add.0,
+                    &self.pipelines.prolong_add.1[par][pc_par],
+                    "prolong_add",
+                    &self.tile_args,
+                    0,
+                );
+                par ^= 1;
+            }
+            for _ in 0..post {
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.bubble_fine.0,
+                    &self.pipelines.bubble_fine.1[par],
+                    "bubble_fine",
+                    1,
+                );
+                rec.dispatch_indirect(
+                    &mut enc,
+                    &self.pipelines.jacobi_fine.0,
+                    &self.pipelines.jacobi_fine.1[par],
+                    "jacobi_fine",
+                    &self.tile_args,
+                    0,
+                );
+                par ^= 1;
+            }
+            debug_assert_eq!(par, self.pressure_parity());
+            rec.dispatch_indirect(
+                &mut enc,
+                &self.pipelines.project.0,
+                &self.pipelines.project.1[par],
+                "project",
+                &self.tile_args,
+                16,
+            );
+
+            // Solid substep 0: mix back from v_s0 (saved in grid_chem by solid_update_coupled)
+            // BEFORE chemistry reuses grid_chem, then apply solid Coulomb wall BCs.
+            if self.solid_dynamic {
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.solid_apply_react_first.0,
+                    &self.pipelines.solid_apply_react_first.1,
+                    "solid_apply_react",
+                    node_groups,
+                );
+            }
+
+            // Pour-over chemistry, thermal, CO₂ bloom & fines (once per frame on final water
+            // substep with full frame dt in gravity.w; strictly gated off on pure-mechanics).
+            if chem_active && ws + 1 == water_substeps {
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.chem_clear.0,
+                    &self.pipelines.chem_clear.1,
+                    "chem_clear",
+                    node_groups,
+                );
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.chem_p2g.0,
+                    &self.pipelines.chem_p2g.1,
+                    "chem_p2g",
+                    part_groups,
+                );
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.chem_grid_solve.0,
+                    &self.pipelines.chem_grid_solve.1[gp],
+                    "chem_grid_solve",
+                    node_groups,
+                );
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.chem_grain_step.0,
+                    &self.pipelines.chem_grain_step.1[gp],
+                    "chem_grain_step",
+                    solid_groups,
+                );
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.chem_water_gather.0,
+                    &self.pipelines.chem_water_gather.1[gp],
+                    "chem_water_gather",
+                    water_groups,
+                );
+                if self.degas_on {
+                    rec.dispatch(
+                        &mut enc,
+                        &self.pipelines.gas_advect_vent.0,
+                        &self.pipelines.gas_advect_vent.1[gp],
+                        "gas_advect_vent",
+                        node_groups,
+                    );
+                    self.gas_parity ^= 1;
+                }
+            }
+
+            rec.dispatch(
+                &mut enc,
+                &self.pipelines.g2p_water.0,
+                &self.pipelines.g2p_water.1,
+                "g2p_water",
+                water_groups,
+            );
+
+            // Advect + Klar Drucker-Prager return-map grains at dt_solid, then run remaining
+            // decoupled solid substeps 1..solid_per_water.
+            if self.solid_dynamic {
+                rec.dispatch(
+                    &mut enc,
+                    &self.pipelines.g2p_solid.0,
+                    &self.pipelines.g2p_solid.1,
+                    "g2p_solid",
+                    solid_groups,
+                );
+                for _ss in 1..solid_per_water {
+                    rec.dispatch(
+                        &mut enc,
+                        &self.pipelines.solid_grid_clear.0,
+                        &self.pipelines.solid_grid_clear.1,
+                        "solid_grid_clear",
+                        node_groups,
+                    );
+                    rec.dispatch(
+                        &mut enc,
+                        &self.pipelines.p2g_solid_dyn.0,
+                        &self.pipelines.p2g_solid_dyn.1,
+                        "p2g_solid_dyn",
+                        solid_groups,
+                    );
+                    rec.dispatch(
+                        &mut enc,
+                        &self.pipelines.solid_update.0,
+                        &self.pipelines.solid_update.1,
+                        "solid_update",
+                        node_groups,
+                    );
+                    rec.dispatch(
+                        &mut enc,
+                        &self.pipelines.solid_apply_react.0,
+                        &self.pipelines.solid_apply_react.1,
+                        "solid_apply_react",
+                        node_groups,
+                    );
+                    rec.dispatch(
+                        &mut enc,
+                        &self.pipelines.g2p_solid.0,
+                        &self.pipelines.g2p_solid.1,
+                        "g2p_solid",
+                        solid_groups,
+                    );
+                }
             }
         }
         let (dispatches, cursor, labels) = rec.finish();
@@ -2821,7 +3807,47 @@ impl Solver for TwofieldSolver {
                 enc.copy_buffer_to_buffer(&ts.resolve, 0, &ts.readback, 0, (cursor as u64) * 8);
             }
         }
+
+        // Periodic non-blocking async copy of [pos | chem] for live browser scorecard metrics.
+        let mut launch_async_map = false;
+        let part_bytes = (self.params.particle_count as u64) * 16;
+        if part_bytes > 0
+            && self.frame_index.is_multiple_of(ASYNC_SAMPLE_STRIDE)
+            && self.async_metrics_state.load(Ordering::Acquire) == ASYNC_IDLE
+        {
+            enc.copy_buffer_to_buffer(&self.pos, 0, &self.async_metrics_buf, 0, part_bytes);
+            enc.copy_buffer_to_buffer(
+                &self.chem,
+                0,
+                &self.async_metrics_buf,
+                part_bytes,
+                part_bytes,
+            );
+            launch_async_map = true;
+        }
+
         self.queue.submit(Some(enc.finish()));
+
+        if launch_async_map {
+            self.async_metrics_gen = self.reset_gen;
+            self.async_metrics_water = self.water_count;
+            self.async_metrics_state
+                .store(ASYNC_PENDING, Ordering::Release);
+            let flag = Arc::clone(&self.async_metrics_state);
+            self.async_metrics_buf.slice(0..(2 * part_bytes)).map_async(
+                wgpu::MapMode::Read,
+                move |res| {
+                    flag.store(
+                        if res.is_ok() {
+                            ASYNC_READY
+                        } else {
+                            ASYNC_FAILED
+                        },
+                        Ordering::Release,
+                    );
+                },
+            );
+        }
 
         self.dispatches = dispatches;
         if let Some(ts) = self.ts.as_mut() {
@@ -2854,16 +3880,15 @@ impl Solver for TwofieldSolver {
     }
 
     fn metrics(&self) -> Metrics {
-        // All values CPU-resident — never a GPU sync here (trait contract). Drawdown/evenness
-        // come from the last `sample_diagnostics`; extraction_yield/tds are 0 placeholders
-        // (the extraction port is deferred — see the plan Scope Boundaries). iteration_count
-        // carries the pressure fine-sweep budget (the per-frame solver work indicator).
+        // All values CPU-resident — never a GPU sync here (trait contract). Refreshed
+        // asynchronously during step() (non-blocking map_async) and on sample_diagnostics().
         Metrics {
-            particle_count: self.water_count + self.solid_count, // live set
+            extraction_yield: self.cached_diag.extraction_yield,
+            tds: self.cached_diag.tds,
             drawdown_time: self.cached_diag.drawdown_time,
             evenness: self.cached_diag.evenness,
+            particle_count: self.water_count + self.solid_count, // live set
             iteration_count: self.fine_sweeps + self.coarse_sweeps,
-            ..Default::default()
         }
     }
 

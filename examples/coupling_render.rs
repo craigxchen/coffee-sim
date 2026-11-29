@@ -1,19 +1,19 @@
-//! Offscreen render of the water/bed coupling (pour_over): writes PPM frames of water draining
-//! through the brown bed at a few moments, so the coupling can be eyeballed without a window.
+//! Offscreen render of water/bed coupling (`pour_over` or `SCENE=dam`) on Unified Two-Field
+//! MLS-MPM (`twofield`): writes PPM frames to `/tmp/coffee-coupling/f*.ppm`.
 //!
-//! Run: `cargo run --release --example coupling_render` → writes /tmp/coffee-coupling/f*.ppm
+//! Run: `cargo run --release --example coupling_render`
 
 use coffee_sim::engine::Scene;
 use coffee_sim::models::Materials;
 use coffee_sim::solvers::base::Solver;
-use coffee_sim::solvers::xpbd::XpbdSolver;
+use coffee_sim::solvers::twofield::TwofieldSolver;
 use coffee_sim::ui::{OrbitCamera, Renderer};
 use coffee_sim::utils::config::Config;
 use coffee_sim::utils::gpu::GpuContext;
 use coffee_sim::EmissionInput;
 use glam::Vec3;
 
-const W: u32 = 768; // ×4 = 3072 bytes/row (256-aligned, no padding needed)
+const W: u32 = 768;
 const H: u32 = 576;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
@@ -22,7 +22,6 @@ fn main() {
         eprintln!("no GPU adapter; skipping.");
         return;
     };
-    // SCENE=dam renders the dam-break-through-a-sand-wall; default is the pour-over bed.
     let dam = std::env::var("SCENE").as_deref() == Ok("dam");
     let scene = if dam {
         Scene::dam_through_sand()
@@ -31,53 +30,33 @@ fn main() {
     };
     let mut mats = Materials::default();
     if dam {
-        // Fine water through a COARSE sand wall: water seeds at particle_spacing, grains at the
-        // (larger) grain_diameter, so the wall has pores bigger than the water that flows through.
         mats.particle_spacing = 0.5;
         mats.support_radius = 1.0;
-        mats.grain_diameter = 1.5; // 3× the water spacing → coarse grains, real pores
-        mats.min_pore_fraction = 0.4;
-        mats.grain_mass = 40.0; // denser than the fine water (ρ_grain > rest_density) so the heavy
-                                // wall holds AND grains sink rather than float under buoyancy
+        mats.grain_diameter = 1.5;
+        mats.grain_mass = 40.0;
     }
     if let Some(gm) = std::env::var("GRAIN_MASS")
         .ok()
         .and_then(|s| s.parse().ok())
     {
-        mats.grain_mass = gm; // heavy grains hold the wall against the surge
+        mats.grain_mass = gm;
     }
-    if let Some(min_pore) = std::env::var("MINPORE").ok().and_then(|s| s.parse().ok()) {
-        mats.min_pore_fraction = min_pore;
-    }
-    let mut cfg = Config::default();
-    if let Some(ds) = std::env::var("DRAGSUB").ok().and_then(|s| s.parse().ok()) {
-        cfg.drag_subiters = ds; // DRAGSUB=0 → drag off (water threads pores without dragging the wall)
-    }
-    // WET=1 turns on absorption: grains wet, swell, darken, drag rises with packing (live porosity),
-    // and the bed gains capillary cohesion. Prints a per-shot volume-conservation + saturation readout.
+    let mut cfg = Config {
+        solid_dynamics: true,
+        ..Config::default()
+    };
     let wet = std::env::var("WET").is_ok();
     if wet {
-        cfg.absorb_rate = 0.5;
-        // Cohesion is in position-correction units (≈ grain diameters), so keep it small: ~0.3
-        // clumps the wet grounds into a coherent bed/wall; large values (≳1) overpower
-        // non-penetration and ball the grains up (position-pull cohesion instability).
-        mats.c_max = 0.3;
+        cfg.tf_absorb_rate = 0.15;
+        cfg.tf_wet_cohesion = 4.0;
     }
-    // Diagnostic overrides to isolate which force launches grains: BUOY=buoyancy_scale, CMAX=c_max.
-    if let Some(b) = std::env::var("BUOY").ok().and_then(|s| s.parse().ok()) {
-        cfg.buoyancy_scale = b;
-    }
-    if let Some(c) = std::env::var("CMAX").ok().and_then(|s| s.parse().ok()) {
-        mats.c_max = c;
-    }
-    let mut solver = XpbdSolver::build(&scene, &mats, &cfg, &gpu);
+    let mut solver = TwofieldSolver::build(&scene, &mats, &cfg, &gpu);
     let phase = solver.read_phases();
     let input = EmissionInput::default();
 
-    // PROF=1: time N steps (no rendering) and dump per-pass timings, then exit.
     if std::env::var("PROF").is_ok() {
         for _ in 0..30 {
-            solver.step(1.0 / 60.0, &input); // warm up
+            solver.step(1.0 / 60.0, &input);
         }
         let t0 = std::time::Instant::now();
         let n = 120;
@@ -101,13 +80,11 @@ fn main() {
 
     let mut renderer = Renderer::new(&gpu, FORMAT, (W, H), 0.5 * mats.particle_spacing);
     renderer.set_grain_radius_scale(mats.grain_diameter / mats.particle_spacing);
-    // Grain saturation tint: V_cap = r_max·rho_ratio·(π/6·d³); pass 1/V_cap so wet grains darken.
     let v_cap =
         mats.r_max * mats.rho_ratio * std::f32::consts::FRAC_PI_6 * mats.grain_diameter.powi(3);
-    let v_w = solver.water_particle_volume();
+    let v_w = mats.particle_spacing.powi(3);
     renderer.set_moisture_scale(1.0 / v_cap);
     let mut camera = OrbitCamera::framing(Vec3::from(scene.box_min), Vec3::from(scene.box_max));
-    // Near-front view for the dam (see the surge → wall → far-side cross-section); 3/4 for the bed.
     camera.orbit(if dam { 0.25 } else { 0.6 }, -0.18);
 
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -140,14 +117,13 @@ fn main() {
         &[90, 240, 450, 750]
     };
     let mut next = 0usize;
-    // For the dam scene, the wall spans x[14,20]; count water that crossed to the far side (x>21).
     let far_x = 21.0f32;
     if wet {
-        let m0 = solver.read_moisture();
-        let vol0: f32 = m0
+        let p0 = solver.read_positions();
+        let vol0: f32 = p0
             .iter()
             .zip(&phase)
-            .map(|(&w, &ph)| if ph == 0 { w * v_w } else { w })
+            .map(|(p, &ph)| if ph == 0 { p[3] * v_w } else { p[3] })
             .sum();
         eprintln!("  f0: total volume {vol0:.2} (conservation baseline)");
     }
@@ -156,8 +132,8 @@ fn main() {
         solver.step(1.0 / 60.0, &input);
         if next < shots.len() && f == shots[next] {
             next += 1;
+            let pos = solver.read_positions();
             if dam {
-                let pos = solver.read_positions();
                 let through = pos
                     .iter()
                     .zip(&phase)
@@ -167,27 +143,27 @@ fn main() {
                 eprintln!("  f{f}: water through wall (x>{far_x:.0}): {through}/{total_water}");
             }
             if wet {
-                // Volume conservation (Σ f_w·V_w + Σ V_abs) + mean grain saturation.
-                let m = solver.read_moisture();
-                let vol: f32 = m
+                let vol: f32 = pos
                     .iter()
                     .zip(&phase)
-                    .map(|(&w, &ph)| if ph == 0 { w * v_w } else { w })
+                    .map(|(p, &ph)| if ph == 0 { p[3] * v_w } else { p[3] })
                     .sum();
-                let (sat_sum, ng) = m.iter().zip(&phase).fold((0.0f32, 0u32), |acc, (&w, &ph)| {
-                    if ph == 1 {
-                        (acc.0 + (w / v_cap).min(1.0), acc.1 + 1)
-                    } else {
-                        acc
-                    }
-                });
+                let (sat_sum, ng) = pos
+                    .iter()
+                    .zip(&phase)
+                    .fold((0.0f32, 0u32), |acc, (p, &ph)| {
+                        if ph == 1 {
+                            (acc.0 + (p[3] / v_cap).min(1.0), acc.1 + 1)
+                        } else {
+                            acc
+                        }
+                    });
                 eprintln!(
                     "  f{f}: total volume {vol:.2} | mean grain saturation {:.3}",
                     sat_sum / ng.max(1) as f32
                 );
             }
             renderer.render(&view, &solver.particles(), &camera);
-            // Copy texture → buffer.
             let mut enc = gpu
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -224,7 +200,6 @@ fn main() {
             });
             rx.recv().unwrap().unwrap();
             let data = slice.get_mapped_range();
-            // RGBA8 → PPM P6 (drop alpha).
             let mut ppm = format!("P6\n{W} {H}\n255\n").into_bytes();
             for px in data.chunks_exact(4) {
                 ppm.extend_from_slice(&px[0..3]);

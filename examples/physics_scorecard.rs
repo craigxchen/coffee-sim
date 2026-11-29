@@ -1,8 +1,5 @@
-//! Quick headless physics scorecard across the active solver families.
-//!
-//! This is an observation harness, not a gate: it prints the same small metric table after a short
-//! run so calibration changes are easy to compare. XPBD and two-field run the V60 pour scene; PB-MPM
-//! is still water-only, so it runs the high-velocity cup-jet impact scene honestly instead.
+//! Quick headless physics scorecard across the active solver families (`twofield` primary +
+//! `mac_gpu` and `mac` staggered-grid reference).
 //!
 //! Run: `cargo run --release --example physics_scorecard`
 //! Tunables: `FRAMES=`, `SPACING=`, `FLOW_ML_S=`.
@@ -12,9 +9,9 @@ use coffee_sim::engine::state::Metrics;
 use coffee_sim::engine::Scene;
 use coffee_sim::models::Materials;
 use coffee_sim::solvers::base::Solver;
-use coffee_sim::solvers::pbmpm::PbmpmSolver;
+use coffee_sim::solvers::mac::MacSolver;
+use coffee_sim::solvers::mac_gpu::MacGpuSolver;
 use coffee_sim::solvers::twofield::TwofieldSolver;
-use coffee_sim::solvers::xpbd::XpbdSolver;
 use coffee_sim::utils::config::Config;
 use coffee_sim::utils::gpu::GpuContext;
 
@@ -36,36 +33,28 @@ fn env_u32(key: &str, default: u32) -> u32 {
 }
 
 fn v60_mats(spacing: f32) -> Materials {
+    let d_grain = 2.0 * spacing;
+    let defaults = Materials::default();
+    let v_dry = std::f32::consts::FRAC_PI_6 * d_grain.powi(3);
     Materials {
         particle_spacing: spacing,
         support_radius: 2.0 * spacing,
-        grain_diameter: 2.0 * spacing,
-        grain_mass: 10.0,
-        c_max: 0.3,
+        particle_mass: spacing.powi(3),
+        grain_diameter: d_grain,
+        grain_mass: defaults.rho_ratio * v_dry,
         fines_fraction: 0.05,
-        ..Materials::default()
-    }
-}
-
-fn xpbd_v60_cfg() -> Config {
-    Config {
-        absorb_rate: 0.5,
-        extract_rate: 1.0,
-        nozzle_radius: 0.25,
-        max_speed: 25.0,
-        substeps: 2,
-        drag_beta_max: 0.92,
-        drag_subiters: 6,
-        impact_scale: 4.0,
-        fines_rate: 0.5,
-        ..Config::default()
+        ..defaults
     }
 }
 
 fn twofield_v60_cfg() -> Config {
     Config {
+        absorb_rate: 0.5,
+        extract_rate: 1.0,
+        fines_rate: 0.5,
         solid_dynamics: true,
         tf_absorb_rate: 0.15,
+        tf_bloom_delay: 1.0,
         tf_wet_cohesion: 4.0,
         tf_filter_floor: true,
         nozzle_radius: 0.55,
@@ -78,19 +67,33 @@ fn twofield_v60_cfg() -> Config {
     }
 }
 
+fn mac_v60_setup() -> (Materials, Config) {
+    let mats = Materials {
+        particle_spacing: 0.4,
+        particle_mass: 0.4_f32.powi(3),
+        support_radius: 0.8,
+        grain_diameter: 0.8,
+        grain_mass: 0.4,
+        ..Materials::default()
+    };
+    let mut cfg = Config {
+        absorb_rate: 0.5,
+        extract_rate: 1.0,
+        drag_scale: 0.005,
+        nozzle_radius: 0.35,
+        seed_jitter: 0.0,
+        ..Config::default()
+    };
+    cfg.mac.cell_size = 0.8;
+    cfg.mac.contact_iterations = 24;
+    cfg.mac.gpu_particle_capacity = 4096;
+    (mats, cfg)
+}
+
 fn center_pour(flow_ml_s: f32) -> EmissionInput {
     EmissionInput {
         kettle_pos: [0.0, 2.5, 0.0],
         flow_rate: flow_ml_s / ML_PER_SIM_UNIT3,
-        pour_angle: 0.0,
-        event: PourEvent::None,
-    }
-}
-
-fn jet_impact_pour() -> EmissionInput {
-    EmissionInput {
-        kettle_pos: [0.0, 2.5, 0.0],
-        flow_rate: 30.0,
         pour_angle: 0.0,
         event: PourEvent::None,
     }
@@ -119,25 +122,6 @@ fn print_row(row: &Row) {
     );
 }
 
-fn run_xpbd(gpu: &GpuContext, frames: u32, spacing: f32, flow_ml_s: f32) -> Row {
-    let mats = v60_mats(spacing);
-    let cfg = xpbd_v60_cfg();
-    let mut solver = XpbdSolver::build(&Scene::v60_pour(), &mats, &cfg, gpu);
-    let input = center_pour(flow_ml_s);
-    for _ in 0..frames {
-        solver.step(DT, &input);
-    }
-    solver.sample_diagnostics();
-    let profile = solver.profile();
-    Row {
-        solver: "xpbd",
-        scene: "v60-pour",
-        metrics: solver.metrics(),
-        dispatches: profile.dispatches_per_frame,
-        gpu_us: profile.total_micros(),
-    }
-}
-
 fn run_twofield(gpu: &GpuContext, frames: u32, spacing: f32, flow_ml_s: f32) -> Row {
     let mats = v60_mats(spacing);
     let cfg = twofield_v60_cfg();
@@ -157,27 +141,34 @@ fn run_twofield(gpu: &GpuContext, frames: u32, spacing: f32, flow_ml_s: f32) -> 
     }
 }
 
-fn run_pbmpm(gpu: &GpuContext, frames: u32, spacing: f32) -> Row {
-    let mats = Materials {
-        particle_spacing: spacing,
-        support_radius: 2.0 * spacing,
-        ..Materials::default()
-    };
-    let cfg = Config {
-        nozzle_radius: 0.25,
-        max_speed: 25.0,
-        ..Config::default()
-    };
-    let mut solver = PbmpmSolver::build(&Scene::debug_high_velocity_jet_impact(), &mats, &cfg, gpu);
-    let input = jet_impact_pour();
+fn run_mac_gpu(gpu: &GpuContext, frames: u32, flow_ml_s: f32) -> Row {
+    let (mats, cfg) = mac_v60_setup();
+    let mut solver = MacGpuSolver::build(&Scene::v60_pour(), &mats, &cfg, gpu);
+    let input = center_pour(flow_ml_s);
     for _ in 0..frames {
         solver.step(DT, &input);
     }
-    solver.sample_diagnostics();
     let profile = solver.profile();
     Row {
-        solver: "pbmpm",
-        scene: "cup-jet",
+        solver: "mac_gpu",
+        scene: "v60-pour",
+        metrics: solver.metrics(),
+        dispatches: profile.dispatches_per_frame,
+        gpu_us: profile.total_micros(),
+    }
+}
+
+fn run_mac_cpu(gpu: &GpuContext, frames: u32, flow_ml_s: f32) -> Row {
+    let (mats, cfg) = mac_v60_setup();
+    let mut solver = MacSolver::build(&Scene::v60_pour(), &mats, &cfg, gpu);
+    let input = center_pour(flow_ml_s);
+    for _ in 0..frames.min(60) {
+        solver.step(DT, &input);
+    }
+    let profile = solver.profile();
+    Row {
+        solver: "mac",
+        scene: "v60-pour",
         metrics: solver.metrics(),
         dispatches: profile.dispatches_per_frame,
         gpu_us: profile.total_micros(),
@@ -199,9 +190,9 @@ fn main() {
         "solver", "scene", "active", "dispatch", "gpu_us", "yield%", "tds%", "even", "drawdown"
     );
     let rows = [
-        run_xpbd(&gpu, frames, spacing, flow_ml_s),
         run_twofield(&gpu, frames, spacing, flow_ml_s),
-        run_pbmpm(&gpu, frames, spacing),
+        run_mac_gpu(&gpu, frames, flow_ml_s),
+        run_mac_cpu(&gpu, frames, flow_ml_s),
     ];
     for row in &rows {
         print_row(row);

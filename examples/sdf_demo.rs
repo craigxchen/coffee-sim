@@ -9,7 +9,7 @@ use coffee_sim::engine::scene::{SeedRegion, Species};
 use coffee_sim::engine::Scene;
 use coffee_sim::models::Materials;
 use coffee_sim::solvers::base::Solver;
-use coffee_sim::solvers::xpbd::XpbdSolver;
+use coffee_sim::solvers::twofield::TwofieldSolver;
 use coffee_sim::ui::{OrbitCamera, Renderer};
 use coffee_sim::utils::config::Config;
 use coffee_sim::utils::gpu::GpuContext;
@@ -58,7 +58,10 @@ fn main() {
     };
     std::fs::create_dir_all("/tmp/coffee-sdf").unwrap();
     let mats = Materials::default();
-    let cfg = Config::default();
+    let cfg = Config {
+        solid_dynamics: true,
+        ..Config::default()
+    };
 
     // Grains poured into a cone: they settle into a funnel held up by the cone wall.
     let cone_scene = Scene {
@@ -154,7 +157,7 @@ fn main() {
 }
 
 fn render(gpu: &GpuContext, scene: &Scene, mats: &Materials, cfg: &Config, steps: u32, path: &str) {
-    let mut solver = XpbdSolver::build(scene, mats, cfg, gpu);
+    let mut solver = TwofieldSolver::build(scene, mats, cfg, gpu);
     let input = EmissionInput::default();
     for _ in 0..steps {
         solver.step(1.0 / 60.0, &input);

@@ -7,7 +7,7 @@
 use coffee_sim::engine::Scene;
 use coffee_sim::models::Materials;
 use coffee_sim::solvers::base::Solver;
-use coffee_sim::solvers::xpbd::XpbdSolver;
+use coffee_sim::solvers::twofield::TwofieldSolver;
 use coffee_sim::utils::config::Config;
 use coffee_sim::utils::gpu::GpuContext;
 use coffee_sim::EmissionInput;
@@ -76,7 +76,11 @@ fn main() {
     mats.grain_diameter *= grind;
     let scene = Scene::pour_over();
     let floor_y = scene.box_min[1];
-    let mut solver = XpbdSolver::build(&scene, &mats, &Config::default(), &gpu);
+    let cfg = Config {
+        solid_dynamics: true,
+        ..Config::default()
+    };
+    let mut solver = TwofieldSolver::build(&scene, &mats, &cfg, &gpu);
     let phase = solver.read_phases();
     let n = phase.len();
     let n_grain = phase.iter().filter(|&&p| p == 1).count();

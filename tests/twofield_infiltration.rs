@@ -92,10 +92,10 @@ const DRAIN_FRAMES_MAX: u32 = ((60.0 / TAU) * 60.0) as u32 + 1; // ≈ 977
 const K_ABS_MIN: f32 = 0.11;
 #[allow(dead_code)]
 const K_ABS_MAX: f32 = 0.20;
-/// Swollen-diameter coffee band (the defaults give +43% at full saturation; gate the +dia is
-/// in a plausible coffee band and monotone, not the literature +15–17% which needs a smaller
-/// r_max·ρ_ratio than the solver defaults — documented in the header).
-const SWELL_DIA_MIN: f64 = 0.12; // ≥ +12% diameter at the measured saturation
+/// Swollen-diameter coffee band using `Materials::swelling_fraction` (default 0.20, giving
+/// `(1 + 0.20 * 1.95)^(1/3) ≈ 1.116`, i.e., ~+11.6% at full saturation and ~+7–10% at partial
+/// saturation — matching realistic roasted coffee grounds instead of an unphysical +43% inflation).
+const SWELL_DIA_MIN: f64 = 0.06; // ≥ +6% diameter at the measured saturation
 /// Bloom delay band in frames (2–6 s physical ≈ 33–98; rounded to 30–110 for the sample).
 const BLOOM_FRAMES_MAX: u32 = 110;
 
@@ -336,15 +336,17 @@ fn total_absorbed(bed: &Bed) -> f64 {
         .sum()
 }
 
-/// Mean grain swollen effective diameter / dry diameter from V_abs (models::wetting cube-root).
+/// Mean grain swollen effective diameter / dry diameter from V_abs using
+/// `models::wetting::effective_volume_swelled` (`Materials::default().swelling_fraction`).
 fn mean_swollen_diameter_ratio(bed: &Bed, d: f64) -> f64 {
     let pos = bed.solver.read_positions();
     let total = pos.len();
     let v_dry = std::f64::consts::PI / 6.0 * d * d * d;
+    let swell_frac = Materials::default().swelling_fraction as f64;
     let grains = &pos[(total - bed.n_grain as usize)..total];
     let s: f64 = grains
         .iter()
-        .map(|p| ((v_dry + p[3] as f64) / v_dry).cbrt())
+        .map(|p| ((v_dry + swell_frac * (p[3] as f64).max(0.0)) / v_dry).cbrt())
         .sum();
     s / grains.len() as f64
 }
@@ -470,7 +472,7 @@ fn green_ampt_suction_exceeds_bare_darcy_early() {
         eprintln!("twofield_infiltration: no GPU adapter; skipping.");
         return;
     };
-    let run = |a_suction: f32| -> f64 {
+    let run = |a_suction: f32, sat_frac: f32| -> f64 {
         let cfg = Config {
             tf_absorb_rate: 0.0, // isolate suction (no volume sink to confound descent)
             tf_suction_accel: a_suction,
@@ -478,30 +480,65 @@ fn green_ampt_suction_exceeds_bare_darcy_early() {
             ..Config::default()
         };
         let spec = BedSpec {
-            pond_layers: 4,
-            sat_frac: 0.5, // partly-dry upper bed: a real wetting front for the suction to act on
+            pond_layers: 6, // deep pond stays above bed_top across the early Green-Ampt window
+            sat_frac,
+            drag_scale: 0.22,
             cfg,
             ..BedSpec::new()
         };
         let mut bed = build_bed(&gpu, &spec);
         let input = EmissionInput::default();
-        for _ in 0..30 {
+        // For a dry bed (sat_frac == 0), track the wetting-front advance (mean y of the lowest
+        // quartile of water particles — directly measures top-down infiltration into dry grounds).
+        // For a saturated bed (sat_frac == 1), track mean water y.
+        let probe_y = |b: &Bed| -> f64 {
+            let pos = b.solver.read_positions();
+            let mut ys: Vec<f64> = pos[..b.n_water as usize]
+                .iter()
+                .filter(|p| p[1] > -1.0e6)
+                .map(|p| p[1] as f64)
+                .collect();
+            if sat_frac < 0.5 {
+                ys.sort_by(f64::total_cmp);
+                let q = (ys.len() / 4).max(1);
+                ys[..q].iter().sum::<f64>() / q as f64
+            } else {
+                ys.iter().sum::<f64>() / ys.len().max(1) as f64
+            }
+        };
+        // Early Green-Ampt window: frames 5..65 on the dry bed while the pond stands above
+        // bed_top; frames 30..90 on the saturated control (past initial pore-lattice settle).
+        let warmup = if sat_frac < 0.5 { 5 } else { 30 };
+        for _ in 0..warmup {
             bed.solver.step(DT, &input);
         }
-        let y0 = top_decile_y(&bed);
+        let y0 = probe_y(&bed);
         for _ in 0..60 {
             bed.solver.step(DT, &input);
         }
-        let y1 = top_decile_y(&bed);
-        (y0 - y1) / (60.0 * DT as f64) // early descent rate
+        let y1 = probe_y(&bed);
+        (y0 - y1) / (60.0 * DT as f64) // early wetting-front / drawdown descent rate
     };
-    let darcy = run(0.0);
-    let suction = run(22.0); // a_suction ≈ ψ_f·g/h, ψ_f ≈ 2.2 su (UNIT MAPPING)
-    println!("twofield U9 Green-Ampt: descent darcy {darcy:.4}/s vs suction {suction:.4}/s (ratio {:.2})", suction / darcy.max(1e-6));
+    // Dry bed (sat_frac = 0): real top-down Green-Ampt wetting front into dry grounds.
+    let darcy = run(0.0, 0.0);
+    let suction = run(22.0, 0.0); // a_suction ≈ ψ_f·g/h, ψ_f ≈ 2.2 su (UNIT MAPPING)
+                                  // Saturated control (sat_frac = 1): Richards matric-potential gradient vanishes identically in
+                                  // a saturated column (no phantom suction out the open filter floor).
+    let darcy_sat = run(0.0, 1.0);
+    let suction_sat = run(22.0, 1.0);
+    println!(
+        "twofield U9 Green-Ampt: dry descent darcy {darcy:.4}/s vs suction {suction:.4}/s (ratio {:.2}) | saturated control {darcy_sat:.4}/s vs {suction_sat:.4}/s (ratio {:.2})",
+        suction / darcy.max(1e-6),
+        suction_sat / darcy_sat.max(1e-6)
+    );
     assert!(darcy.is_finite() && suction.is_finite());
     assert!(
-        suction > darcy * 1.15,
+        darcy > 0.0 && suction > darcy * 1.15,
         "suction-on early infiltration {suction:.4} not measurably above bare Darcy {darcy:.4}"
+    );
+    assert!(
+        darcy_sat > 0.0 && suction_sat <= darcy_sat * 1.08,
+        "saturated bed must not accelerate under suction (phantom floor suction): {suction_sat:.4} vs {darcy_sat:.4}"
     );
 }
 

@@ -94,9 +94,8 @@ fn solid_volume_at(n: u32) -> f32 {
 }
 
 // Wall-truncated control volume of a node: how many of its 8 adjacent cell slots are inside
-// the box and outside the SDF solids (the node_setup truncation rule, shared so φ_s and the
-// density floor normalize identically).
-fn node_vis(xp: vec3<f32>) -> f32 {
+// the box and outside the SDF solids for phase `ph` (PHASE_WATER or PHASE_SOLID).
+fn node_vis(xp: vec3<f32>, ph: u32) -> f32 {
     var vis = 0.0;
     let h = params.grid_origin.w;
     for (var oz = 0; oz < 2; oz = oz + 1) {
@@ -106,7 +105,7 @@ fn node_vis(xp: vec3<f32>) -> f32 {
                 let cc = xp + cs * (0.5 * h);
                 var ok = all(cc >= params.box_min.xyz) && all(cc <= params.box_max.xyz);
                 if (ok && params.num_solids > 0u) {
-                    ok = solid_union(cc, PHASE_WATER).dist >= 0.0;
+                    ok = solid_union(cc, ph).dist >= 0.0;
                 }
                 if (ok) {
                     vis = vis + 1.0;
@@ -118,19 +117,19 @@ fn node_vis(xp: vec3<f32>) -> f32 {
 }
 
 // φ_f at a node: the B-spline-scattered solid volume over the VISIBLE control volume
-// (vis/8·h³). Without the truncation normalization, wall/floor nodes in a wall-flush bed
-// read φ_s ≈ half the interior value, the drag there drops ~4× (Kozeny-Carman is quadratic
-// in φ_s), and the column drains through an artificial low-drag wall annulus — measured 2–5×
-// the Darcy prediction before this fix. Zero-solid nodes skip everything (exact-zero
-// passthrough: φ_f = 1.0 bitwise, no vis loop cost in water-only scenes).
-fn node_phi_f(n: u32, xp: vec3<f32>) -> f32 {
+// (vis/8·h³). Zero-solid nodes skip everything (exact-zero passthrough: φ_f = 1.0 bitwise).
+fn node_phi_f_for_phase(n: u32, xp: vec3<f32>, ph: u32) -> f32 {
     let sv = solid_volume_at(n);
     if (sv <= 0.0) {
         return 1.0;
     }
     let h = params.grid_origin.w;
-    let vis = max(node_vis(xp), 1.0);
+    let vis = max(node_vis(xp, ph), 1.0);
     return 1.0 - min(sv / (h * h * h * vis / 8.0), PHI_S_MAX);
+}
+
+fn node_phi_f(n: u32, xp: vec3<f32>) -> f32 {
+    return node_phi_f_for_phase(n, xp, PHASE_WATER);
 }
 
 // =================================== p2g_solid =================================================
@@ -155,11 +154,10 @@ fn p2g_solid(@builtin(global_invocation_id) gid: vec3<u32>) {
     base = clamp(base, vec3<i32>(0), vec3<i32>(params.grid_dims.xyz) - vec3<i32>(3));
     let fx = xl - vec3<f32>(base);
     var w = bspline_w(fx);
-    // U9 swelling (KTD-8): the EFFECTIVE grain volume is the dry sphere volume π/6·d³ plus the
-    // absorbed water volume V_abs (pos.w on grains — models::wetting effective_volume), so a
-    // saturating grain raises the local φ_s and lowers K(φ) as it swells. With absorption off
-    // V_abs ≡ 0 and this is bit-identical to the U6 constant params.coupling.z.
-    let vg = params.coupling.z + max(pos[p].w, 0.0);
+    // U9 swelling (KTD-8): effective external grain volume is V_dry + swelling_fraction * V_abs
+    // (models::wetting::effective_volume_swelled; params.box_max.w = Materials::swelling_fraction).
+    // With absorption off V_abs ≡ 0 and this is bit-identical to params.coupling.z.
+    let vg = params.coupling.z + params.box_max.w * max(pos[p].w, 0.0);
     for (var k = 0; k < 3; k = k + 1) {
         for (var j = 0; j < 3; j = j + 1) {
             for (var i2 = 0; i2 < 3; i2 = i2 + 1) {
@@ -173,12 +171,17 @@ fn p2g_solid(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // =================================== drag_fold =================================================
 // Grid forces + the exponential drag fold + the grid-node boundary conditions (header).
+// Dispatched via 4×4×4 active-node-tile indirect workgroups (`active_tiles`, @workgroup_size(64)).
 @compute @workgroup_size(256)
-fn drag_fold(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let n = gid.x;
-    if (n >= params.grid_dims.w) {
+fn drag_fold(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let c = active_node_coords(wg.x, lid.x);
+    if (any(c >= params.grid_dims.xyz)) {
         return;
     }
+    let n = node_index(vec3<i32>(c));
     let gv = grid_vel[n];
     let mass = gv.w;
     if (mass <= params.extra.z) {
@@ -186,50 +189,198 @@ fn drag_fold(@builtin(global_invocation_id) gid: vec3<u32>) {
         react[n] = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         return;
     }
-    var v = gv.xyz;
-    var g = params.gravity.xyz;
-    let c = node_coords(n);
+    let v0 = gv.xyz;
+    var v = v0;
+    let g_ext = params.gravity.xyz;
+    var g = g_ext;
     let xp = params.grid_origin.xyz + vec3<f32>(f32(c.x), f32(c.y), f32(c.z)) * params.grid_origin.w;
     let sv = solid_volume_at(n);
-    // U9 wetting-front capillary suction (KTD-4b, Green-Ampt body force): on water nodes INSIDE
-    // the bed (sv > 0) that sit at the unsaturated front — water present here but the node one
-    // cell BELOW carries less water mass (the dry advancing front) — add a downward acceleration
-    // a_suction (mapped from ψ_f; see tests/twofield_infiltration.rs UNIT MAPPING). Folded into
-    // the gravity source g so the exponential drag integrator carries it exactly (same as
-    // gravity). a_suction = 0 (Config default) is exact passthrough (no front detection cost).
+    // U9 wetting-front capillary suction (3D symmetric Richards matric-potential gradient):
+    // a_cap = −a_suction · ∇S_w over the porous bed, where S_w = clamp(m / (φ_f·ρ_rest·h³), 0, 1)
+    // is the local pore saturation. Open-air boundaries outside the bed (sv_nb == 0, mass_nb == 0)
+    // mirror s_self (Neumann — capillary pores never suck water into open air or across the
+    // domain bottom). Vanishes identically in a uniformly saturated bed. Because capillary force
+    // is an internal water-solid interaction, the equal-and-opposite reaction is captured in
+    // `imp = mass * (v0 + g_ext * dt - v)`.
     let a_suction = params.wet1.x;
-    if (a_suction > 0.0 && sv > 0.0 && mass > params.extra.z) {
+    if (a_suction > 0.0 && mass > params.extra.z) {
         let h = params.grid_origin.w;
-        let below = vec3<i32>(c) - vec3<i32>(0, 1, 0);
-        var drier_below = true; // domain edge counts as "open below" (front at the base)
-        if (below.y >= 0) {
-            let mb = grid_vel[node_index(below)].w;
-            drier_below = mb < mass * 0.5; // the cell below carries < half this node's water
+        let h3 = h * h * h;
+        let rho_rest = params.extra.x;
+        let phi_self = node_phi_f(n, xp);
+        let s_self = clamp(mass / max(phi_self * rho_rest * h3, 1.0e-6), 0.0, 1.0);
+        let nd = vec3<i32>(params.grid_dims.xyz);
+        let ci = vec3<i32>(c);
+
+        // Capillary suction acts across any face touching porous bed material (sv > 0 or sv_nb > 0),
+        // pulling water from wetter pores/pond-interface into drier pores. Faces strictly in open
+        // air (sv == 0 && sv_nb == 0) or at the domain bottom mirror s_self (Neumann = 0).
+        var sx_m = s_self;
+        if (ci.x > 0) {
+            let nb = ci + vec3<i32>(-1, 0, 0);
+            let idx = node_index(nb);
+            let sv_nb = solid_volume_at(idx);
+            let m_nb = grid_vel[idx].w;
+            if ((sv > 0.0 && (sv_nb > 0.0 || m_nb > params.extra.z)) || sv_nb > 0.0) {
+                let x_nb = params.grid_origin.xyz + vec3<f32>(nb) * h;
+                let phi_nb = node_phi_f(idx, x_nb);
+                sx_m = clamp(m_nb / max(phi_nb * rho_rest * h3, 1.0e-6), 0.0, 1.0);
+            }
         }
-        if (drier_below) {
-            g = g - vec3<f32>(0.0, a_suction, 0.0); // pull water down into the dry front
+        var sx_p = s_self;
+        if (ci.x + 1 < nd.x) {
+            let nb = ci + vec3<i32>(1, 0, 0);
+            let idx = node_index(nb);
+            let sv_nb = solid_volume_at(idx);
+            let m_nb = grid_vel[idx].w;
+            if ((sv > 0.0 && (sv_nb > 0.0 || m_nb > params.extra.z)) || sv_nb > 0.0) {
+                let x_nb = params.grid_origin.xyz + vec3<f32>(nb) * h;
+                let phi_nb = node_phi_f(idx, x_nb);
+                sx_p = clamp(m_nb / max(phi_nb * rho_rest * h3, 1.0e-6), 0.0, 1.0);
+            }
         }
+        var sy_m = s_self;
+        if (ci.y > 0) {
+            let nb = ci + vec3<i32>(0, -1, 0);
+            let idx = node_index(nb);
+            let sv_nb = solid_volume_at(idx);
+            let m_nb = grid_vel[idx].w;
+            if ((sv > 0.0 && (sv_nb > 0.0 || m_nb > params.extra.z)) || sv_nb > 0.0) {
+                let x_nb = params.grid_origin.xyz + vec3<f32>(nb) * h;
+                let phi_nb = node_phi_f(idx, x_nb);
+                sy_m = clamp(m_nb / max(phi_nb * rho_rest * h3, 1.0e-6), 0.0, 1.0);
+            }
+        }
+        var sy_p = s_self;
+        if (ci.y + 1 < nd.y) {
+            let nb = ci + vec3<i32>(0, 1, 0);
+            let idx = node_index(nb);
+            let sv_nb = solid_volume_at(idx);
+            let m_nb = grid_vel[idx].w;
+            if ((sv > 0.0 && (sv_nb > 0.0 || m_nb > params.extra.z)) || sv_nb > 0.0) {
+                let x_nb = params.grid_origin.xyz + vec3<f32>(nb) * h;
+                let phi_nb = node_phi_f(idx, x_nb);
+                sy_p = clamp(m_nb / max(phi_nb * rho_rest * h3, 1.0e-6), 0.0, 1.0);
+            }
+        }
+        var sz_m = s_self;
+        if (ci.z > 0) {
+            let nb = ci + vec3<i32>(0, 0, -1);
+            let idx = node_index(nb);
+            let sv_nb = solid_volume_at(idx);
+            let m_nb = grid_vel[idx].w;
+            if ((sv > 0.0 && (sv_nb > 0.0 || m_nb > params.extra.z)) || sv_nb > 0.0) {
+                let x_nb = params.grid_origin.xyz + vec3<f32>(nb) * h;
+                let phi_nb = node_phi_f(idx, x_nb);
+                sz_m = clamp(m_nb / max(phi_nb * rho_rest * h3, 1.0e-6), 0.0, 1.0);
+            }
+        }
+        var sz_p = s_self;
+        if (ci.z + 1 < nd.z) {
+            let nb = ci + vec3<i32>(0, 0, 1);
+            let idx = node_index(nb);
+            let sv_nb = solid_volume_at(idx);
+            let m_nb = grid_vel[idx].w;
+            if ((sv > 0.0 && (sv_nb > 0.0 || m_nb > params.extra.z)) || sv_nb > 0.0) {
+                let x_nb = params.grid_origin.xyz + vec3<f32>(nb) * h;
+                let phi_nb = node_phi_f(idx, x_nb);
+                sz_p = clamp(m_nb / max(phi_nb * rho_rest * h3, 1.0e-6), 0.0, 1.0);
+            }
+        }
+        // Dimensional match: a_suction = ψ_f·g / h is the capillary acceleration across a 1-cell
+        // wetting front (ΔS = 1 over Δx = h) — pure 3D symmetric Richards' law (Neumann at open
+        // air and bottom floor, zero in uniformly saturated bed, exact 3rd-law reaction in imp).
+        let grad_s = clamp(
+            vec3<f32>(sx_p - sx_m, sy_p - sy_m, sz_p - sz_m),
+            vec3<f32>(-1.0),
+            vec3<f32>(1.0),
+        );
+        g = g - a_suction * grad_s;
     }
     var sig = 1.0;
     var imp = vec3<f32>(0.0);
     if (sv > 0.0) {
         let phi_f = node_phi_f(n, xp); // truncation-normalized (see node_phi_f)
-        let phi_s = 1.0 - phi_f;
-        let beta = drag_rate_blended(phi_s, phi_f);
-        let a = beta * params.dt;
-        let e = exp(-a);
-        var srcf: f32;
-        if (a < 1.0e-3) {
-            srcf = params.dt * (1.0 - 0.5 * a); // series guard: (1−e)/β without cancellation
-        } else {
-            srcf = (1.0 - e) / beta;
+        var phi_f_eff = phi_f;
+        var k_rel = 1.0;
+        var s_gas = 0.0;
+        // Brew-gated fines clogging + CO₂ Corey relative permeability (models::fines / models::degassing).
+        // Pure-mechanics scenes (brew_on == 0 && fines_on == 0) skip this completely (bitwise identical).
+        if (chem_params.therm2.z > 0.5 || chem_params.therm2.w > 0.5) {
+            let gf = grid_gas_fines[n];
+            if (chem_params.therm2.w > 0.5) {
+                let h_c = params.grid_origin.w;
+                let vis_c = max(node_vis(xp, PHASE_WATER), 1.0);
+                let fines_dphi = gf.y / (h_c * h_c * h_c * vis_c / 8.0);
+                phi_f_eff = clamp(phi_f - fines_dphi, 0.05, 0.999);
+            }
+            if (chem_params.therm2.z > 0.5 && chem_params.gas_fines.y > 0.0) {
+                s_gas = clamp(gf.w, 0.0, 0.95);
+                let s_water = clamp(1.0 - s_gas, 0.0, 1.0);
+                k_rel = max(pow(s_water, chem_params.gas_fines2.z), 0.05);
+            }
         }
-        let naive = v + g * params.dt; // the no-drag path (what the ledger is measured against)
-        v = v * e + g * srcf;          // forced exponential integrator, v_s = 0
-        sig = srcf / params.dt;
-        imp = mass * (naive - v);      // pair-update impulse absorbed by the frozen skeleton
+        let phi_s = 1.0 - phi_f_eff;
+        let beta = drag_rate_blended(phi_s, phi_f_eff) / k_rel;
+        let naive = v0 + g_ext * params.dt; // no-drag, no-internal-capillary water trajectory
+        var dynamic_coupled = false;
+        if (params.splas0.x > 0.5) {
+            let snode = grid_svel[n];
+            let m_s = snode.w;
+            if (m_s > params.extra.z) {
+                // Exact 2×2 implicit coupled drag step conserving m_f·v_f + m_s·v_s:
+                //   v_f* = v0 + g·dt,  v_s* = grid_svel (already has g·dt + a_stress·dt)
+                //   θ = 1 / (1 + β_rel·dt),  β_rel = β / w_s = β·(1 + m_f/m_s)
+                //   v_cm = w_f·v_f* + w_s·v_s*,  u_drag = θ·(v_f* − v_s*)
+                //   v_f_drag = v_cm + w_s·u_drag,  v_s_drag = v_cm − w_f·u_drag
+                // Paired with exact 2×2 pressure mobilities in node_setup/project so hydrostatic
+                // equilibrium (v_f=v_s=0, ∇p=ρ_w·g), Darcy steady flow, and Skempton B=1 hold
+                // simultaneously at every drag stiffness β·dt ∈ [0, ∞).
+                let v_f_star = v0 + g * params.dt;
+                // Gentle CO₂ bloom dome buoyancy when trapped pore gas is present in fresh grounds.
+                var v_s_star = snode.xyz;
+                if (s_gas > 0.01) {
+                    v_s_star = v_s_star - (0.08 * s_gas) * g_ext * solid_dt();
+                }
+                let m_tot = mass + m_s;
+                let w_f = mass / m_tot;
+                let w_s = m_s / m_tot;
+                let beta_rel = beta / max(w_s, 1.0e-6);
+                let theta = 1.0 / (1.0 + beta_rel * params.dt);
+                let v_cm = w_f * v_f_star + w_s * v_s_star;
+                let u_drag = theta * (v_f_star - v_s_star);
+                v = v_cm + w_s * u_drag;
+                var v_s_drag = v_cm - w_f * u_drag;
+                // Keep post-drag solid velocity non-penetrating on domain box faces so
+                // cell_classify's mixture divergence matches node_setup's wall constraints.
+                let bc_eps = 1.0e-4;
+                if (xp.x <= params.box_min.x + bc_eps && v_s_drag.x < 0.0) { v_s_drag.x = 0.0; }
+                if (xp.x >= params.box_max.x - bc_eps && v_s_drag.x > 0.0) { v_s_drag.x = 0.0; }
+                if (xp.y <= params.box_min.y + bc_eps && v_s_drag.y < 0.0) { v_s_drag.y = 0.0; }
+                if (xp.y >= params.box_max.y - bc_eps && v_s_drag.y > 0.0) { v_s_drag.y = 0.0; }
+                if (xp.z <= params.box_min.z + bc_eps && v_s_drag.z < 0.0) { v_s_drag.z = 0.0; }
+                if (xp.z >= params.box_max.z - bc_eps && v_s_drag.z > 0.0) { v_s_drag.z = 0.0; }
+                grid_svel[n] = vec4<f32>(v_s_drag, m_s);
+                sig = theta;
+                imp = mass * (naive - v); // exact 3rd-law drag + capillary impulse onto solid
+                dynamic_coupled = true;
+            }
+        }
+        if (!dynamic_coupled) {
+            let a = beta * params.dt;
+            let e = exp(-a);
+            var srcf: f32;
+            if (a < 1.0e-3) {
+                srcf = params.dt * (1.0 - 0.5 * a); // series guard: (1−e)/β without cancellation
+            } else {
+                srcf = (1.0 - e) / beta;
+            }
+            v = v0 * e + g * srcf;          // forced exponential integrator, v_s = 0
+            sig = srcf / params.dt;
+            imp = mass * (naive - v);       // pair-update impulse absorbed by the frozen skeleton
+        }
     } else {
-        v = v + g * params.dt; // exact-zero passthrough: byte-identical pre-U6 gravity path
+        v = v0 + g * params.dt; // exact-zero passthrough: byte-identical pre-U6 gravity path
     }
 
     // --- grid-node BC (moved verbatim from U2's grid_update; see its original comments) -------
@@ -255,10 +406,21 @@ fn drag_fold(@builtin(global_invocation_id) gid: vec3<u32>) {
     // reverted). The open base keeps the y-min face open for the water field.
     if (!wall_bc_multi()) {
         // SINGLE-NORMAL (default): box-face axis zeroing + the most-penetrated SDF normal, banded,
-        // box-orthogonalized — byte-identical to the original BC.
-        if (xp.x <= params.box_min.x + eps || xp.x >= params.box_max.x - eps) { v.x = 0.0; }
-        if ((xp.y <= params.box_min.y + eps && !open_base) || xp.y >= params.box_max.y - eps) { v.y = 0.0; }
-        if (xp.z <= params.box_min.z + eps || xp.z >= params.box_max.z - eps) { v.z = 0.0; }
+        // box-orthogonalized — byte-identical to the original BC. In dynamic-bed mode, zero `imp`
+        // on constrained box-face axes because the rigid box wall (not grain drag) arrests that
+        // component (where `project` also has `dv = 0 ⇒ via = 0`).
+        if (xp.x <= params.box_min.x + eps || xp.x >= params.box_max.x - eps) {
+            v.x = 0.0;
+            if (params.splas0.x > 0.5) { imp.x = 0.0; }
+        }
+        if ((xp.y <= params.box_min.y + eps && !open_base) || xp.y >= params.box_max.y - eps) {
+            v.y = 0.0;
+            if (params.splas0.x > 0.5) { imp.y = 0.0; }
+        }
+        if (xp.z <= params.box_min.z + eps || xp.z >= params.box_max.z - eps) {
+            v.z = 0.0;
+            if (params.splas0.x > 0.5) { imp.z = 0.0; }
+        }
         if (params.num_solids > 0u) {
             let hit = solid_union(xp, PHASE_WATER);
             if (hit.dist < WALL_BAND * params.grid_origin.w) {
@@ -364,8 +526,9 @@ fn p2g_moisture(@builtin(global_invocation_id) gid: vec3<u32>) {
         quantity = f_w * wet_v_water();
         lane = 0u; // SUPPLY
     } else {
+        let si = p - (params.particle_count - params.solid_count);
         let v_abs = pos[p].w;
-        let demand = wet_demand(v_abs) * bloom_factor(chem[p].x);
+        let demand = wet_demand(v_abs) * bloom_factor(grain_aux[si].w);
         if (demand <= 0.0) { return; } // saturated / unbloomed grain: no demand
         quantity = demand;
         lane = 1u; // DEMAND
@@ -435,8 +598,10 @@ fn g2p_absorb(@builtin(global_invocation_id) gid: vec3<u32>) {
         let new_f = max(f_w - loss / wet_v_water(), 0.0);
         pos[p] = vec4<f32>(x, new_f);
     } else {
+        let si = p - (params.particle_count - params.solid_count);
         let v_abs = pos[p].w;
-        let demand = wet_demand(v_abs) * bloom_factor(chem[p].x);
+        let ga = grain_aux[si];
+        let demand = wet_demand(v_abs) * bloom_factor(ga.w);
         // Wet-contact clock for the bloom gate: a grain touching water (any local supply) ticks
         // its timer regardless of whether it absorbed this step (it can be saturated yet wet).
         var touching = false;
@@ -458,7 +623,7 @@ fn g2p_absorb(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         pos[p] = vec4<f32>(x, v_abs + gain);
         if (touching) {
-            chem[p] = vec4<f32>(chem[p].x + params.dt, chem[p].y, chem[p].z, chem[p].w);
+            grain_aux[si] = vec4<f32>(ga.x, ga.y, ga.z, ga.w + params.dt);
         }
     }
 }

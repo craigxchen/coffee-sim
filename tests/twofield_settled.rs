@@ -120,7 +120,6 @@ fn web_cfg() -> Config {
     Config {
         nozzle_radius: 0.55,
         max_speed: 12.0,
-        xsph_viscosity_c: 0.02,
         ..Config::default()
     }
 }

@@ -22,7 +22,7 @@ use coffee_sim::emission::PourEvent;
 use coffee_sim::engine::Scene;
 use coffee_sim::models::Materials;
 use coffee_sim::solvers::base::Solver;
-use coffee_sim::solvers::xpbd::XpbdSolver;
+use coffee_sim::solvers::twofield::TwofieldSolver;
 use coffee_sim::ui::{OrbitCamera, Renderer};
 use coffee_sim::utils::config::Config;
 use coffee_sim::utils::gpu::GpuContext;
@@ -75,7 +75,7 @@ struct State {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
-    solver: XpbdSolver,
+    solver: TwofieldSolver,
     scene: Scene,
     camera: OrbitCamera,
     input: EmissionInput,
@@ -201,37 +201,45 @@ impl ApplicationHandler for App {
             let r = std::env::var("SPACING")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.12)
-                .max(0.08);
+                .unwrap_or(0.22)
+                .max(0.10);
+            let d_grain = 2.0 * r;
+            let v_dry = std::f32::consts::FRAC_PI_6 * d_grain.powi(3);
             mats.particle_spacing = r;
             mats.support_radius = 2.0 * r;
-            mats.grain_diameter = 2.0 * r;
-            mats.grain_mass = 10.0;
+            mats.particle_mass = r.powi(3);
+            mats.grain_diameter = d_grain;
+            mats.grain_mass = mats.rho_ratio * v_dry;
         }
-        // WET=1 turns on Phase 1.4 wetting (mixed scenes): grains absorb water, swell, darken, gain
-        // capillary cohesion, and drag rises with local packing. Off by default (mechanical coupling
-        // only). Wire the grain saturation tint so wetting is visible.
         let mut cfg = Config::default();
+        if matches!(
+            scene_kind.as_str(),
+            "bed" | "pour" | "dam" | "v60" | "v60pour"
+        ) {
+            cfg.solid_dynamics = true;
+        }
         if std::env::var("WET").is_ok() {
             cfg.absorb_rate = 0.5;
-            // Small cohesion (position-correction units): ~0.3 clumps wet grounds into a coherent
-            // bed; larger values overpower non-penetration and ball the grains up.
-            mats.c_max = 0.3;
+            cfg.tf_absorb_rate = 0.15;
+            cfg.tf_wet_cohesion = 4.0;
         }
         if scene_kind == "v60pour" {
-            // The brew showcase: grains wet (and visibly darken) as the pour soaks them, and extract.
             cfg.absorb_rate = 0.5;
             cfg.extract_rate = 1.0;
-            // Nozzle radius 0.25 (default 0.5): the emitted layer disc has this radius, so 0.5 gave a
-            // 1.0-wide descending CURTAIN. 0.25 makes a tight straight-down column ("funnel down").
-            cfg.nozzle_radius = 0.25;
-            // Velocity backstop 25 (default 50): safety net for the wall contact-response — just above
-            // the deepest legitimate fall (~20), below the ~28 domain-crossing speed; caps any residual
-            // transient pressure burst without clipping real flow.
-            cfg.max_speed = 25.0;
+            cfg.fines_rate = 0.5;
+            cfg.tf_absorb_rate = 0.15;
+            cfg.tf_bloom_delay = 1.0;
+            cfg.tf_wet_cohesion = 4.0;
+            cfg.tf_filter_floor = true;
+            cfg.nozzle_radius = 0.55;
+            cfg.max_speed = 12.0;
+            cfg.tf_flip_c_surface = 0.1;
+            cfg.tf_flip_density_gate = 0.5;
+            cfg.tf_flip_div_scale = 1.0;
+            cfg.tf_flip_water_splash_cap = 20.0;
         }
         let pour = (scene_kind == "v60pour").then(brew_recipe);
-        let solver = XpbdSolver::build(&scene, &mats, &cfg, &gpu);
+        let solver = TwofieldSolver::build(&scene, &mats, &cfg, &gpu);
         let mut renderer = Renderer::new(
             &gpu,
             format,

@@ -6,6 +6,11 @@
 //! CPU mirror of what the GPU absorption passes compute, so the conservation/swelling math is
 //! unit-tested here first. Reference values + ranges: the wetting plan + `KEEP.md` §1.
 
+/// Default external swelling fraction of absorbed water volume. Roasted coffee grounds store
+/// most absorbed water inside internal cellular micropores, so only ~20% expands external volume
+/// (giving ~25–39% total swelling at `r_max = 1.5` instead of an unphysical +195%).
+pub const DEFAULT_SWELLING_FRACTION: f32 = 0.20;
+
 /// Per-grain absorption capacity, as a **volume of water** the grain can hold.
 ///
 /// `r_max` is the gravimetric moisture ratio at saturation (mass water / mass dry solid; coffee
@@ -14,6 +19,17 @@
 #[inline]
 pub fn capacity(v_dry: f32, r_max: f32, rho_ratio: f32) -> f32 {
     r_max * rho_ratio * v_dry
+}
+
+/// Per-grain absorption capacity derived directly from actual dry mass `m_dry` and water density
+/// `rho_w`: `V_cap = r_max · m_dry / rho_w`. Guarantees saturation water mass equals `r_max · m_dry`
+/// regardless of how `grain_mass` vs `grain_diameter` were chosen.
+#[inline]
+pub fn v_cap_from_mass(m_dry: f32, rho_w: f32, r_max: f32) -> f32 {
+    if rho_w <= 1.0e-9 {
+        return 0.0;
+    }
+    (r_max.max(0.0) * m_dry.max(0.0)) / rho_w
 }
 
 /// Saturation fraction `s ∈ [0, 1]` = absorbed volume over capacity. Drives the cohesion curve.
@@ -32,6 +48,14 @@ pub fn saturation(v_abs: f32, v_cap: f32) -> f32 {
 #[inline]
 pub fn effective_volume(v_dry: f32, v_abs: f32) -> f32 {
     v_dry + v_abs
+}
+
+/// Physical swollen grain volume accounting for internal cellular microporosity: only `swell_frac`
+/// ∈ `[0, 1]` of absorbed water volume expands the grain's external envelope; the remainder fills
+/// internal pores (`V_eff = V_dry + clamp(swell_frac, 0, 1) · max(V_abs, 0)`).
+#[inline]
+pub fn effective_volume_swelled(v_dry: f32, v_abs: f32, swell_frac: f32) -> f32 {
+    v_dry + swell_frac.clamp(0.0, 1.0) * v_abs.max(0.0)
 }
 
 /// Swollen contact diameter from the swollen volume (a sphere grows as the cube root of volume).
@@ -66,7 +90,9 @@ pub fn water_eff_mass(particle_mass: f32, f_w: f32) -> f32 {
 #[inline]
 pub fn absorb_demand(v_abs: f32, v_cap: f32, k_abs: f32, dt: f32) -> f32 {
     let deficit = (v_cap - v_abs).max(0.0);
-    deficit * (1.0 - (-k_abs * dt).exp())
+    let k = k_abs.max(0.0);
+    let dt = dt.max(0.0);
+    deficit * (1.0 - (-k * dt).exp())
 }
 
 #[cfg(test)]
@@ -133,5 +159,18 @@ mod tests {
     fn volume_identity_holds() {
         let (v_dry, v_abs) = (1.2, 0.7);
         assert!((v_dry + v_abs - effective_volume(v_dry, v_abs)).abs() < EPS);
+    }
+
+    #[test]
+    fn v_cap_from_mass_and_partial_swelling_are_physical() {
+        assert!((v_cap_from_mass(2.0, 1.0, 1.5) - 3.0).abs() < EPS);
+        assert_eq!(v_cap_from_mass(2.0, 0.0, 1.5), 0.0);
+        let v_dry = 1.0;
+        let v_cap = capacity(v_dry, 1.5, 1.3); // 1.95
+        let v_eff = effective_volume_swelled(v_dry, v_cap, DEFAULT_SWELLING_FRACTION);
+        assert!((v_eff - (1.0 + 0.20 * 1.95)).abs() < EPS);
+        // Negative k_abs / dt guarded to zero demand.
+        assert_eq!(absorb_demand(0.2, 1.0, -1.0, 0.01), 0.0);
+        assert_eq!(absorb_demand(0.2, 1.0, 1.0, -0.01), 0.0);
     }
 }

@@ -3,9 +3,8 @@
 //! are data (`engine/solvers.json`), not trait code.
 
 pub mod base;
+pub mod mac;
+pub mod mac_gpu;
 pub mod noop;
 pub mod pass_recorder;
-pub mod pbmpm;
-pub mod seam;
 pub mod twofield;
-pub mod xpbd;
