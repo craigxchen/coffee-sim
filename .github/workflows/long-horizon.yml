@@ -1,18 +1,12 @@
-name: Long Horizon Diagnostics
+name: Physics Diagnostics
 
 on:
   workflow_dispatch:
-    inputs:
-      settle_frames:
-        description: "Post-pour settle frames for volume_conservation_long_settle; use 7200 for a full local-style diagnostic."
-        type: string
-        required: false
-        default: "600"
   schedule:
     - cron: "0 9 * * *"
 
 concurrency:
-  group: long-horizon-${{ github.ref }}
+  group: physics-diagnostics-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -22,15 +16,12 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   WGPU_BACKEND: vulkan
-  COFFEE_SIM_LONG_SETTLE_FRAMES: ${{ inputs.settle_frames || '600' }}
-  COFFEE_SIM_LONG_SETTLE_LOG_FRAMES: "120"
-  COFFEE_SIM_SHAPE_SETTLE_FRAMES: "240"
 
 jobs:
   diagnostics:
-    name: Long-settle physics diagnostics
+    name: Headless physics diagnostics
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -48,33 +39,16 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: long-horizon-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          key: physics-diag-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            long-horizon-${{ runner.os }}-
+            physics-diag-${{ runner.os }}-
 
-      - name: Long mass-conservation settle
-        timeout-minutes: 20
-        run: >
-          cargo test -p coffee-sim-wasm volume_conservation_long_settle --lib
-          -- --ignored --nocapture --test-threads=1
+      - name: Two-field brew & conservation suite
+        run: |
+          cargo test --release --test twofield_brew -- --test-threads=1
+          cargo test --release --test twofield_water --test twofield_pressure --test twofield_coupling -- --test-threads=1
 
-      - name: Known free-surface shape target
-        timeout-minutes: 15
-        continue-on-error: true
-        run: >
-          cargo test -p coffee-sim-wasm pooled_water_shape_stays_bounded_after_initial_settle --lib
-          -- --ignored --nocapture --test-threads=1
-
-      - name: Known center-pour filter-contact property target
-        timeout-minutes: 10
-        continue-on-error: true
-        run: >
-          cargo test -p coffee-sim-wasm center_pour_filter_contact_has_no_side_jets --lib
-          -- --ignored --nocapture --test-threads=1
-
-      - name: Known seeded filter water-block property target
-        timeout-minutes: 10
-        continue-on-error: true
-        run: >
-          cargo test -p coffee-sim-wasm filter_water_block_settles_without_wall_sheeting --lib
-          -- --ignored --nocapture --test-threads=1
+      - name: MAC oracle suite
+        run: |
+          cargo test --release --lib solvers::mac
+          cargo test --release --test mac_gpu -- --test-threads=1

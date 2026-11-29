@@ -1,83 +1,67 @@
 # Coffee Sim
 
-`coffee-sim` is a browser-based pour-over coffee simulation powered by Rust,
-WebAssembly, and WebGPU.
+`coffee-sim` is an interactive, real-time **pour-over coffee simulator** built in Rust with
+`wgpu` + WGSL — water poured through a deformable coffee bed in a dripper, with believable
+flow, bed deformation, and an extraction model whose causal levers (grind, temperature,
+ratio, pour technique, freshness, evenness) drive the right outcomes.
 
-![Coffee Sim center pour](docs/assets/coffee-sim-center-pour.gif)
+It is organized as a **modular library of complete fluid-simulation solvers** behind one
+seam (`Solver`), sharing one physics layer (`models`) so methods can be implemented and
+compared fairly. One WGSL codebase targets native desktop now and WASM + WebGPU later.
 
-## Features
-
-- 3D V60-style pour-over scene
-- WebGPU MPM particle simulation
-- interactive pour controls
-- orbit, zoom, and pan camera controls
-- built-in benchmark and debug scenes
-- browser-based diagnostics overlay
+> **Status: active development.** **Unified Two-Field MLS-MPM (`twofield`)** is the primary
+> interactive WebGPU solver (coupled water + deformable elastoplastic coffee bed, Darcy drag,
+> wetting/swelling, extraction, CO₂ bloom, and fines). **`mac`** (CPU f64) and **`mac_gpu`**
+> (WebGPU) serve as the staggered-grid porous-mixture correctness oracle and strict-8-buffer
+> fallback; `noop_a`/`noop_b` validate the Phase 0 harness. The legacy v1 MPM code remains on
+> `origin/*`.
 
 ## Quick Start
 
-Prerequisites:
-
-- Rust: <https://rustup.rs/>
-- the `wasm32-unknown-unknown` Rust target
-- `wasm-pack`
-- a local static file server
-- a browser with WebGPU support
-
-Clone the repo and install the WebAssembly tooling:
+Prerequisites: [Rust](https://rustup.rs/) and a GPU with a Metal/Vulkan/DX12 backend.
 
 ```bash
 git clone https://github.com/craigxchen/coffee-sim.git
 cd coffee-sim
-rustup target add wasm32-unknown-unknown
-cargo install wasm-pack --locked
+cargo run --example phase0_noop   # headless Phase 0 demo (skips if no GPU adapter)
+cargo run --release --example mac_pourover # small MAC coffee+water reference brew (CPU)
 ```
 
-Build the browser bundle:
+## Web app
 
 ```bash
-wasm-pack build crates/sim-wasm --target web --release --out-dir www-3d/pkg
+wasm-pack build --target web --out-dir www/pkg
+python3 -m http.server 8080 --directory www
 ```
 
-Serve the app with any static file server. For example, with Python 3:
-
-```bash
-cd crates/sim-wasm/www-3d
-python3 -m http.server 8080
-```
-
-Open <http://localhost:8080>.
-
-## Controls
-
-- Drag to orbit the camera.
-- Scroll to zoom.
-- Use `W/A/S/D` to pan.
-- Use pause and reset from the sidebar.
-- Switch between Center Pour, Water Only, and the Debug Scenes tab.
-- Adjust water velocity in meters per second.
-- Move the spout in X/Z with the plane control and adjust spout height with the
-  height slider.
-- Show Debug Stats to inspect simulation diagnostics.
-
-## Project Layout
-
-- `crates/sim-core`: shared math/types
-- `crates/sim-wasm`: WASM API, WebGPU renderer, browser UI, and simulation
-- `crates/sim-wasm/www-3d`: browser app
-- `docs/ARCHITECTURE.md`: implementation notes
+Open [the MAC WebGPU solver](http://localhost:8080/?solver=mac_gpu), or select
+**MAC porous mixture (WebGPU)** in the solver dropdown. See the
+[GPU backend notes](docs/plans/solver_mac_gpu.md) for validation and numerical limits.
 
 ## Development
 
-Useful checks:
-
 ```bash
 cargo fmt --check
-cargo clippy -p coffee-sim-wasm -- -D warnings
-cargo test -p coffee-sim-wasm --lib
-wasm-pack build crates/sim-wasm --target web --release --out-dir www-3d/pkg
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo run --example phase0_noop
 ```
+
+## Project Layout
+
+Single crate; the repo root is the workspace + package. Modular blocks under `src/`:
+
+- `engine/` — orchestration: `Scene`, `Simulator`, `State`, the solver registry + catalog.
+- `solvers/` — the `Solver` seam and active methods: `twofield` (primary Unified Two-Field MLS-MPM), `mac`/`mac_gpu` (staggered-grid correctness oracle), and `noop` (harness validators).
+- `models/` — shared physics + materials, imported by every solver.
+- `emission/` — particle emission (coffee + water).
+- `ui/` — rendering, controls, overlays (consumes canonical state only).
+- `profiling/` — local timestamp + dispatch profiler.
+- `utils/` — `GpuContext`, spatial hash, SDF, kernels, RNG, geometry, config.
 
 ## More Info
 
-- [Architecture](docs/ARCHITECTURE.md)
+- [Architecture](docs/ARCHITECTURE.md) — authoritative top-level design.
+- [Sub-module plans](docs/plans/) — per-block detail.
+- [MAC porous-mixture reference](docs/plans/solver_mac.md) — independent `mac` solver, coupling equations, configuration, and validation limits.
+- [KEEP.md](KEEP.md) — salvaged reference values (calibration, units, geometry) from v1.
