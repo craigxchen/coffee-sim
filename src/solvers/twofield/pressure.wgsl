@@ -561,8 +561,13 @@ fn cell_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h3 = h * h * h;
     let rho = mass / (max(cnt, 1.0) * h3);
     var f = clamp(rho / (SURF_FULL_FRAC * params.extra.x), 0.0, 1.0);
-    if (cnt == 0.0 || mmin < SURF_MIN_CORNER * params.extra.x * h3
-        || atomicLoad(&cell_cnt[c]) == 0u) {
+    // Keep sparse mid-air droplets ballistic, while activating pressure as soon as a
+    // particle-bearing cell (cell_cnt > 0) reaches substantial fill (`rho >= SURF_FULL_FRAC·ρ_rest`)
+    // even when its far top corners are still light — prevents thin jets/drips hitting the cup
+    // floor from consolidating into a single node before spreading out.
+    let corner_ok = mmin >= SURF_MIN_CORNER * params.extra.x * h3
+        || rho >= SURF_FULL_FRAC * params.extra.x;
+    if (cnt == 0.0 || !corner_ok || atomicLoad(&cell_cnt[c]) == 0u) {
         f = 0.0;
     }
     let center = params.grid_origin.xyz + (vec3<f32>(cc) + vec3<f32>(0.5)) * h;
